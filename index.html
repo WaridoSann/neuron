@@ -4,27 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Influx nerveux</title>
-<meta name="claude:search" content="Animation 3D plein écran, en boucle infinie : un influx nerveux électrique parcourt un neurone, franchit la synapse et passe au neurone suivant. Fond sombre, éclairs bleus, cyan et violets, étincelles et particules. Aucun texte ni bouton, on regarde.">
+<meta name="claude:search" content="Animation 3D plein écran, en boucle infinie : un influx nerveux électrique parcourt un neurone, franchit la synapse et passe au neurone suivant. Fond sombre, vrais éclairs ramifiés qui éclairent la matière, étincelles, plasma et particules, en bleu, cyan et violet. Aucun texte ni bouton, on regarde.">
 <style>
   :root { color-scheme: dark; }
   html, body { height: 100%; margin: 0; background: #02030a; overflow: hidden; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: none; }
 </style>
 <script type="importmap">
-{ "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
-} }
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js" } }
 </script>
 </head>
 <body>
 <script type="module">
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 
 /* =====================================================================
    PRINCIPE
@@ -32,14 +24,24 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
    Trois neurones différents se répètent à l'infini : quand t revient à 0,
    la caméra recule d'exactement trois neurones et l'image est identique.
    La boucle est donc sans couture, et rien ne s'accumule en mémoire.
+
+   LES ÉCLAIRS
+   Leur forme n'est pas dessinée : elle pousse, comme dans l'air réel, par
+   « claquage diélectrique » (modèle de Niemeyer, Pietronero et Wiesmann,
+   1984, celui des vraies simulations de foudre). Chaque éclair a ensuite
+   la vie d'un vrai : un précurseur avance, touche, l'arc s'allume d'un
+   coup, se rallume une à trois fois par le même chemin, puis s'éteint.
    ===================================================================== */
 
 /* ============ 1. RÉGLAGES ============ */
 const REGLAGES = {
   vitesse: 1,            // 0.5 = ralenti, 2 = deux fois plus vite
-  halo: 0.2,            // force du bloom
-  etincelles: 2600,      // par neurone
-  ions: 1700,            // particules lentes, par neurone
+  eclairs: 1,            // luminosité des éclairs
+  quantite: 1,           // part des éclairs gardée (0.5 = moitié moins)
+  lumiere: 1,            // lumière que les éclairs jettent sur les neurones
+  halo: 1,               // halo photographique autour de ce qui brille
+  etincelles: 2400,      // par neurone
+  ions: 1500,            // particules lentes, par neurone
   chainesDeFond: 7,      // réseaux de neurones à l'arrière-plan
   nettete: 1.75,         // densité de pixels maximale
 };
@@ -68,6 +70,7 @@ function hasard(graine) {       // générateur pseudo-aléatoire reproductible
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+const cloche = R => R() + R() + R() + R() - 2;      // à peu près gaussien
 function direction(R) {
   const z = R() * 2 - 1, a = R() * Math.PI * 2, r = Math.sqrt(1 - z * z);
   return V(r * Math.cos(a), r * Math.sin(a), z);
@@ -77,7 +80,7 @@ function perpendiculaires(t) {
   return [u, t.clone().cross(u)];
 }
 
-/* Courbe échantillonnée à pas constant */
+/* Courbe échantillonnée à pas constant, avec un repère qui la suit sans vriller */
 class Chemin {
   constructor(ctrl, n = 120) {
     const c = new THREE.CatmullRomCurve3(ctrl, false, 'centripetal');
@@ -85,6 +88,7 @@ class Chemin {
     this.p = c.getSpacedPoints(n);
     this.n = n;
     this.long = c.getLength();
+    this.rayon = () => 0.3;      // rayon extérieur en fonction de u, fixé à la construction
   }
   en(u, out = V()) {
     const x = borne(u) * this.n, i = Math.min(this.n - 1, Math.floor(x));
@@ -94,29 +98,48 @@ class Chemin {
     const i = Math.min(this.n - 1, Math.floor(borne(u) * this.n));
     return out.subVectors(this.p[i + 1], this.p[i]).normalize();
   }
+  /* Point à la distance h de l'axe, dans la direction d'angle an */
+  autour(u, an, h, out = V()) {
+    if (!this.N) {
+      this.N = []; this.B = [];
+      const t = this.tangente(0); let n = perpendiculaires(t)[0];
+      for (let i = 0; i <= this.n; i++) {
+        this.tangente(i / this.n, t);
+        n = n.clone().addScaledVector(t, -n.dot(t)).normalize();
+        this.N.push(n); this.B.push(t.clone().cross(n));
+      }
+    }
+    const x = borne(u) * this.n, i = Math.min(this.n - 1, Math.floor(x)), f = x - i, c = Math.cos(an) * h, s = Math.sin(an) * h;
+    const p = this.p[i], q = this.p[i + 1], N = this.N[i], M = this.N[i + 1], B = this.B[i], D = this.B[i + 1];
+    return out.set(
+      mix(p.x, q.x, f) + mix(N.x, M.x, f) * c + mix(B.x, D.x, f) * s,
+      mix(p.y, q.y, f) + mix(N.y, M.y, f) * c + mix(B.y, D.y, f) * s,
+      mix(p.z, q.z, f) + mix(N.z, M.z, f) * c + mix(B.z, D.z, f) * s);
+  }
 }
 
 /* Accumulateur de géométrie. aT = instant où le signal atteint le sommet */
 class Maillage {
   constructor() { this.pos = []; this.nor = []; this.t = []; this.g = []; this.idx = []; }
-  tube(ch, rayon, temps, { seg = 10, pas = 0.45, fins = [], genre = 0 } = {}) {
-    const us = new Set([0, 1]);
-    const n = Math.max(4, Math.ceil(ch.long / pas));
-    for (let i = 1; i < n; i++) us.add(i / n);
-    for (const f of fins) for (const s of [0.015, 0.05, 0.11, 0.2, 0.32, 0.5, 0.8, 1.15, 1.6]) {
-      if (s < ch.long * 0.5) us.add(f ? 1 - s / ch.long : s / ch.long);
+  tube(ch, rayon, temps, { seg = 10, pas = 0.45, fins = [], genre = 0, us = null } = {}) {
+    const E = new Set(us || [0, 1]);
+    if (!us) {
+      const n = Math.max(4, Math.ceil(ch.long / pas));
+      for (let i = 1; i < n; i++) E.add(i / n);
+      for (const f of fins) for (const s of [0.012, 0.035, 0.08, 0.14, 0.22, 0.32, 0.45, 0.6, 0.78, 0.98, 1.2, 1.45, 1.7, 2]) {
+        if (s < ch.long * 0.5) E.add(f ? 1 - s / ch.long : s / ch.long);
+      }
     }
-    const U = [...us].sort((a, b) => a - b);
+    const U = [...E].sort((a, b) => a - b);
     const base = this.pos.length / 3, P = V(), Tg = V(), N = V(), B = V(), d = V();
     ch.tangente(0, Tg);
     N.copy(perpendiculaires(Tg)[0]);
-    U.forEach((u, i) => {
+    U.forEach(u => {
       ch.en(u, P); ch.tangente(u, Tg);
       N.addScaledVector(Tg, -N.dot(Tg)).normalize();
       B.crossVectors(Tg, N);
-      const a = U[Math.max(0, i - 1)], b = U[Math.min(U.length - 1, i + 1)];
-      const pente = (rayon(b * ch.long, ch.long) - rayon(a * ch.long, ch.long)) / ((b - a) * ch.long);
-      const r = rayon(u * ch.long, ch.long);
+      const s = u * ch.long, h = Math.max(0.004, Math.min(0.03, s * 0.6, (ch.long - s) * 0.6)), a = Math.max(0, s - h), b = Math.min(ch.long, s + h);
+      const pente = (rayon(b, ch.long) - rayon(a, ch.long)) / (b - a), r = rayon(s, ch.long);
       for (let j = 0; j <= seg; j++) {
         const an = j / seg * Math.PI * 2;
         d.copy(N).multiplyScalar(Math.cos(an)).addScaledVector(B, Math.sin(an));
@@ -150,6 +173,7 @@ class Maillage {
 const bulbe = (s, R, base) => s < 0.45
   ? R * Math.pow(Math.max(0, 1 - Math.pow(1 - s / 0.45, 4)), 0.25)
   : mix(R, base, lisse(0.45, 1.9, s));
+const R_BOUTON = s => bulbe(s, 0.82, 0.17), R_RECEPTEUR = s => bulbe(s, 0.72, 0.24);
 
 const CENTRE = [V(0, 0, 0), V(0, 5, -4), V(0, -4, 3)];   // position de chaque soma
 
@@ -167,22 +191,22 @@ const CONTACTS = CENTRE.map((c, v) => {
 function construireNeurone(v, fin) {
   const R = hasard(100 + v * 17), corps = new Maillage(), gaine = new Maillage();
   const C = CENTRE[v], suivant = (v + 1) % K;
-  const seg = fin ? 12 : 6, pas = fin ? 0.4 : 1.3;
+  const seg = fin ? 16 : 6, pas = fin ? 0.4 : 1.3;
   const bosses = [];
   const chemins = { dendrites: [], terminaisons: [], noeuds: [] };
 
   /* Petites épines le long d'une dendrite */
   const epines = (ch, rayon, temps, densite) => {
-    if (!fin) return;
     const n = Math.floor(ch.long * densite);
     for (let i = 0; i < n; i++) {
       const u = 0.12 + R() * 0.8, p = ch.en(u), t = ch.tangente(u);
       const [a, b] = perpendiculaires(t), an = R() * 6.283, r = rayon(u * ch.long, ch.long);
       const d = a.multiplyScalar(Math.cos(an)).addScaledVector(b, Math.sin(an)).addScaledVector(t, (R() - 0.5) * 0.7).normalize();
       const l = 0.22 + R() * 0.3, h = temps(u) + 0.02;
+      if (!fin) continue;
       const e = new Chemin([p.clone().addScaledVector(d, r * 0.7), p.clone().addScaledVector(d, r + l * 0.5), p.clone().addScaledVector(d, r + l)], 6);
-      corps.tube(e, (s, L) => { const x = s / L; return x > 0.98 ? 0.002 : 0.03 + 0.055 * Math.exp(-Math.pow((x - 0.75) / 0.2, 2)); },
-        () => h, { seg: 6, pas: 0.1 });
+      corps.tube(e, (s, L) => { const x = s / L; return x > 0.99 ? 0.002 : (0.03 + 0.06 * Math.exp(-Math.pow((x - 0.76) / 0.19, 2))) * Math.sqrt(borne((1 - x) / 0.14)); },
+        () => h, { seg: 7, us: [0, 0.3, 0.52, 0.66, 0.78, 0.88, 0.95, 1] });
     }
   };
 
@@ -209,14 +233,15 @@ function construireNeurone(v, fin) {
   };
 
   /* Dendrites réceptrices : du contact synaptique vers le soma */
-  CONTACTS[v].forEach(({ p, axe }, j) => {
+  CONTACTS[v].forEach(({ p, axe }) => {
     const vers = p.clone().sub(C).multiplyScalar(0.16).add(V(-0.6, 0, 0)).normalize();
     bosses.push(vers);
     const m = p.clone().lerp(C, 0.45).add(V(0, (R() - 0.5) * 2.4, (R() - 0.5) * 2.4));
     const ch = new Chemin([p.clone(), p.clone().addScaledVector(axe, 1.6), m,
       C.clone().addScaledVector(vers, RAYON_SOMA + 1.6), C.clone().addScaledVector(vers, RAYON_SOMA * 0.7)]);
-    const ray = (s, Lg) => s < 1.9 ? bulbe(s, 0.72, 0.24) : mix(0.24, 0.42, s / Lg) + 0.8 * Math.exp(-(Lg - s) * 0.8);
+    const ray = (s, Lg) => s < 1.9 ? R_RECEPTEUR(s) : mix(0.24, 0.42, s / Lg) + 0.8 * Math.exp(-(Lg - s) * 0.8);
     const tps = u => u * TPS.soma;
+    ch.rayon = u => ray(borne(u) * ch.long, ch.long);
     corps.tube(ch, ray, tps, { seg: fin ? 24 : 8, pas, fins: [0], genre: u => 1 - lisse(0.3, 1.4, u * ch.long) });
     epines(ch, ray, tps, 2);
     chemins.dendrites.push(ch);
@@ -244,22 +269,24 @@ function construireNeurone(v, fin) {
   }
   ctrl.push(B);
   const axone = new Chemin(ctrl, 300), Lx = axone.long;
-  const NG = 6, debut = 4.4, lg = (Lx - debut - 0.6) / NG, trou = 0.75;
+  const NG = 6, debut = 4.4, lg = (Lx - debut - 0.6) / NG, trou = 0.75, gaines = [];
   for (let i = 0; i <= NG; i++) chemins.noeuds.push((debut + i * lg - trou / 2) / Lx);
   const presNoeud = u => Math.max(...chemins.noeuds.map(n => Math.exp(-Math.pow((u - n) * Lx / 0.36, 2))));
   const tAxe = u => mix(TPS.axone, TPS.terminaisons, u);
-  corps.tube(axone, s => 0.36 + 0.1 * presNoeud(s / Lx) + 1.15 * Math.exp(-s * 0.75), tAxe,
-    { seg, pas: fin ? 0.2 : 1, genre: u => 2 * presNoeud(u) });
+  const rAxe = s => 0.36 + 0.1 * presNoeud(s / Lx) + 1.15 * Math.exp(-s * 0.75);
+  corps.tube(axone, rAxe, tAxe, { seg, pas: fin ? 0.2 : 1, genre: u => 2 * presNoeud(u) });
   for (let i = 0; i < NG; i++) {              // gaines de myéline
     const a = (debut + i * lg) / Lx, b = (debut + (i + 1) * lg - trou) / Lx, bosse = 0.3 + R() * 0.4;
     const pts = Array.from({ length: 9 }, (_, k) => axone.en(mix(a, b, k / 8)));
-    const g = new Chemin(pts, 60);
-    gaine.tube(g, (s, Lg) => {
-      const x = s / Lg;
-      return 0.4 + 0.52 * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(2 * x - 1), 7)), 0.5)
-        + 0.1 * Math.exp(-Math.pow((x - bosse) / 0.09, 2)) + 0.025 * Math.sin(x * 23 + i);
-    }, u => tAxe(mix(a, b, u)), { seg: fin ? 20 : 8, pas: fin ? 0.16 : 0.9 });
+    const rg = x => 0.4 + 0.52 * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(2 * x - 1), 7)), 0.5)
+      + 0.1 * Math.exp(-Math.pow((x - bosse) / 0.09, 2)) + 0.025 * Math.sin(x * 23 + i);
+    gaine.tube(new Chemin(pts, 60), (s, Lg) => rg(s / Lg), u => tAxe(mix(a, b, u)), { seg: fin ? 36 : 8, pas: fin ? 0.18 : 0.9 });
+    gaines.push([a, b, rg]);
   }
+  axone.rayon = u => {
+    for (const [a, b, rg] of gaines) if (u >= a && u <= b) return rg((u - a) / (b - a));
+    return rAxe(borne(u) * Lx);
+  };
 
   /* Terminaisons : de l'embranchement aux boutons synaptiques */
   CONTACTS[suivant].forEach(({ p, axe }) => {
@@ -268,77 +295,324 @@ function construireNeurone(v, fin) {
     const ch = new Chemin([B.clone().addScaledVector(t0, -0.5), B.clone().addScaledVector(t0, d * 0.16),
       B.clone().lerp(bout, 0.55).add(V(0, (R() - 0.5) * 1.6, (R() - 0.5) * 1.6)),
       bout.clone().addScaledVector(axe, -1.9), bout]);
-    const ray = (s, Lg) => Lg - s < 1.9 ? bulbe(Lg - s, 0.82, 0.17) : mix(0.32, 0.17, s / Lg)
+    const ray = (s, Lg) => Lg - s < 1.9 ? R_BOUTON(Lg - s) : mix(0.32, 0.17, s / Lg)
       + 0.13 * Math.exp(-Math.pow((s / Lg - 0.55) * Lg / 0.5, 2));
     const tps = u => mix(TPS.terminaisons, TPS.fente, u);
-    corps.tube(ch, ray, tps, { seg: fin ? 24 : 8, pas, fins: [1], genre: u => lisse(1.4, 0.3, (1 - u) * ch.long) });
+    ch.rayon = u => ray(borne(u) * ch.long, ch.long);
+    corps.tube(ch, ray, tps, { seg: fin ? 24 : 8, pas, fins: [1], genre: u => 1 - lisse(0.3, 1.4, (1 - u) * ch.long) });
     chemins.terminaisons.push(ch);
   });
 
   /* Soma : sphère étirée vers chaque prolongement */
-  const ico = new THREE.IcosahedronGeometry(1, fin ? 28 : 7), ip = ico.attributes.position, d = V();
+  const ico = new THREE.IcosahedronGeometry(1, fin ? 26 : 7), ip = ico.attributes.position, d = V();
   const rayonSoma = d => {
     let r = RAYON_SOMA * (0.93 + 0.05 * Math.sin(d.x * 4 + v) * Math.sin(d.y * 5) + 0.03 * Math.sin(d.z * 9 + d.x * 7));
     for (const b of bosses) r += 0.62 * Math.exp((d.dot(b) - 1) * 13);
     return r;
   };
-  const e1 = V(), e2 = V(), P0 = V(), P1 = V(), P2 = V(), n0 = corps.pos.length / 3;
+  const e1 = V(), e2 = V(), P0 = V(), P1 = V(), P2 = V(), vus = new Map();
   for (let i = 0; i < ip.count; i++) {
     d.fromBufferAttribute(ip, i).normalize();
-    const [a, b] = perpendiculaires(d), h = 0.02;
-    P0.copy(d).multiplyScalar(rayonSoma(d));
-    e1.copy(d).addScaledVector(a, h).normalize(); P1.copy(e1).multiplyScalar(rayonSoma(e1));
-    e2.copy(d).addScaledVector(b, h).normalize(); P2.copy(e2).multiplyScalar(rayonSoma(e2));
-    const n = P1.sub(P0).cross(P2.sub(P0)).normalize();
-    if (n.dot(d) < 0) n.negate();
-    corps.pos.push(P0.x + C.x, P0.y + C.y, P0.z + C.z);
-    corps.nor.push(n.x, n.y, n.z);
-    corps.t.push(mix(TPS.soma, TPS.axone, d.x * 0.5 + 0.5));
-    corps.g.push(0);
-    corps.idx.push(n0 + i);
+    const cle = Math.round(d.x * 5e3) + ',' + Math.round(d.y * 5e3) + ',' + Math.round(d.z * 5e3);
+    let k = vus.get(cle);
+    if (k === undefined) {
+      k = corps.pos.length / 3; vus.set(cle, k);
+      const [a, b] = perpendiculaires(d), h = 0.02;
+      P0.copy(d).multiplyScalar(rayonSoma(d));
+      e1.copy(d).addScaledVector(a, h).normalize(); P1.copy(e1).multiplyScalar(rayonSoma(e1));
+      e2.copy(d).addScaledVector(b, h).normalize(); P2.copy(e2).multiplyScalar(rayonSoma(e2));
+      const n = P1.sub(P0).cross(P2.sub(P0)).normalize();
+      if (n.dot(d) < 0) n.negate();
+      corps.pos.push(P0.x + C.x, P0.y + C.y, P0.z + C.z);
+      corps.nor.push(n.x, n.y, n.z);
+      corps.t.push(mix(TPS.soma, TPS.axone, d.x * 0.5 + 0.5));
+      corps.g.push(0);
+    }
+    corps.idx.push(k);
   }
 
-  const res = { corps: corps.fin(), gaine: gaine.fin(), axone, tAxe, ...chemins, C };
+  const res = { corps: corps.fin(), gaine: gaine.fin(), axone, tAxe, rayonSoma, bosses, ...chemins, C };
   if (fin) { res.etincelles = faireEtincelles(res, v); res.ions = faireIons(res, v); }
   return res;
 }
 
-/* ============ 4. PARTICULES (trajectoires calculées par la carte graphique) ============ */
-function geoAttr(champs, n) {
-  const g = new THREE.BufferGeometry();
-  for (const [nom, [tab, k]] of Object.entries(champs)) g.setAttribute(nom, new THREE.Float32BufferAttribute(tab, k));
-  g.boundingSphere = new THREE.Sphere(V(L / 2), 60);
+/* ============ 4. ÉCLAIRS : LA FORME ============ */
+/* Croissance pas à pas. Chaque pointe sent le champ électrique : la cible l'attire,
+   le canal déjà chargé la repousse. Elle avance dans une direction tirée au sort avec
+   une probabilité proportionnelle au carré du champ, et se divise parfois.
+   Avec cible : relie (0,0,0) à (1,0,0). Sans cible : aigrette qui meurt dans le vide. */
+const vn = (x, y, z) => { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; };
+function eclair(R, o) {
+  const X = [0], Y = [0], Z = [0], par = [-1], q = [0], { pas } = o;
+  let pointes = [{ i: 0, d: [1, 0, 0], ordre: 0, reste: o.cible ? 1e9 : 1 }], touche = -1;
+  for (let k = 1; k < (o.departs || 1); k++) pointes.push({ i: 0, d: vn(0.8 + R(), cloche(R), cloche(R)), ordre: 0, reste: 0.5 + R() * 0.6 });
+  for (let it = 1; it < 6 / pas && pointes.length && touche < 0; it++) {
+    const suite = [];
+    for (const t of pointes) {
+      const px = X[t.i], py = Y[t.i], pz = Z[t.i]; let ex = o.cible ? 0 : 1, ey = 0, ez = 0;
+      if (o.cible) {
+        const bx = 1 - px, d = Math.hypot(bx, py, pz) + 1e-6, f = (t.ordre ? 0.55 : 1 + 0.45 / (d + 0.05)) / d;
+        ex = bx * f; ey = -py * f; ez = -pz * f;
+        if (!t.ordre && d < pas * 1.7) { X.push(1); Y.push(0); Z.push(0); par.push(t.i); q.push(it); touche = X.length - 1; break; }
+      }
+      let rx = 0, ry = 0, rz = 0;
+      for (let j = 0; j < X.length; j += 2) {
+        const ax = px - X[j], ay = py - Y[j], az = pz - Z[j], r2 = ax * ax + ay * ay + az * az;
+        if (r2 < pas * pas * 6) continue;
+        const f = 1 / (r2 * Math.sqrt(r2) + 2e-4); rx += ax * f; ry += ay * f; rz += az * f;
+      }
+      const rn = Math.hypot(rx, ry, rz) + 1e-9, k = o.repulsion * Math.min(1, rn * 0.015) / rn;
+      const E = vn(ex + rx * k, ey + ry * k, ez + rz * k);
+      const tirer = () => {
+        const c = []; let tot = 0;
+        for (let n = 0; n < 9; n++) {
+          const des = o.desordre * (0.35 + 1.5 * R() * R() * R());
+          const d = vn(t.d[0] + E[0] * o.suivi + cloche(R) * des, t.d[1] + E[1] * o.suivi + cloche(R) * des, t.d[2] + E[2] * o.suivi + cloche(R) * des);
+          const w = Math.pow(Math.max(0.02, d[0] * E[0] + d[1] * E[1] + d[2] * E[2]), 2); tot += w; c.push(d, w);
+        }
+        let r = R() * tot; for (let n = 0; n < 18; n += 2) { r -= c[n + 1]; if (r <= 0) return c[n]; }
+        return c[16];
+      };
+      const poser = (d, ordre, reste) => {
+        const l = pas * (0.65 + 0.7 * R());
+        X.push(px + d[0] * l); Y.push(py + d[1] * l); Z.push(pz + d[2] * l); par.push(t.i); q.push(it);
+        if (reste > l) suite.push({ i: X.length - 1, d, ordre, reste: reste - l });
+      };
+      const d1 = tirer();
+      poser(d1, t.ordre, t.reste);
+      if (X.length < o.noeuds && t.ordre < o.ordres && R() < o.branche * Math.pow(0.7, t.ordre)) {
+        const [a, b] = perpendiculaires(V(...d1)), an = R() * 6.283, ou = 0.5 + 0.5 * R(), c = Math.cos(an) * ou, s = Math.sin(an) * ou;
+        poser(vn(d1[0] + a.x * c + b.x * s, d1[1] + a.y * c + b.y * s, d1[2] + a.z * c + b.z * s), t.ordre + 1,
+          o.lbranche * (0.25 + 1.2 * R() * R()) * Math.pow(0.6, t.ordre));
+      }
+    }
+    pointes = suite;
+  }
+  /* Courant dans chaque tronçon : chaque pointe en tire un peu, sommé jusqu'à la racine */
+  const n = X.length, I = new Float32Array(n), fils = new Uint8Array(n), main = new Uint8Array(n), bout = new Float32Array(n);
+  for (let i = 1; i < n; i++) fils[par[i]]++;
+  for (let i = n - 1; i > 0; i--) { I[i] += fils[i] ? 0.35 : 1.35; I[par[i]] += I[i]; bout[par[i]] = Math.max(bout[par[i]], bout[i] + 1); }
+  if (touche >= 0) for (let i = touche; i >= 0; i = par[i]) main[i] = 1;
+  const C = Float32Array.from(X, (_, i) => main[i] ? 1
+    : Math.min(0.62, Math.pow(I[i] / I[0], 0.55) * (touche >= 0 ? 0.75 : 1.4)) * Math.min(1, 0.22 + bout[i] / 9));
+  const Q = Float32Array.from(q, x => x / q[n - 1]);
+  /* Grandes cassures : un déplacement en ligne brisée, à trois échelles, nul aux extrémités */
+  const brise = Array.from({ length: 6 }, () => Array.from({ length: 40 }, () => cloche(R)));
+  const casse = (x, k) => { let r = 0; x = borne(x, 0, 1.6); [3.3, 7.7, 17].forEach((fr, i) => { const u = x * fr, j = Math.floor(u), t = brise[k + i]; r += mix(t[j], t[j + 1], u - j) * [0.07, 0.045, 0.026][i]; }); return r * Math.min(1, x * 7, o.cible ? Math.max(0, 1 - x) * 7 : 1); };
+  for (let i = 1; i < n; i++) { Y[i] += casse(X[i], 0) * o.casse; Z[i] += casse(X[i], 3) * o.casse; }
+  let s = { n, x: X, y: Y, z: Z, par, m: main, ca: new Float32Array(n), cb: new Float32Array(n), qa: new Float32Array(n), qb: Q, e: new Float32Array(n) }, eclat = 1, ep = 1;
+  for (let i = 1; i < n; i++) {                     // l'éclat et l'épaisseur varient doucement le long du canal
+    const p = par[i]; eclat = mix(eclat, 0.72 + 0.62 * R(), 0.35); ep = mix(ep, 0.55 + 0.9 * R(), 0.3);
+    s.ca[i] = eclat * (main[i] ? C[p] : Math.min(C[p], C[i] * 1.25)); s.cb[i] = eclat * C[i]; s.qa[i] = Q[p]; s.e[i] = main[i] ? ep : ep * (0.4 + 0.6 * C[i]);
+  }
+  /* Un canal réel est tortueux à toutes les échelles : chaque tronçon est encore cassé en deux */
+  for (let k = 0; k < (o.finesse || 1); k++) {
+    const m = 2 * s.n - 1, t = { n: m, m: new Uint8Array(m).fill(1), par: new Int32Array(m) };
+    for (const c of ['x', 'y', 'z', 'ca', 'cb', 'qa', 'qb', 'e']) t[c] = new Float32Array(m);
+    for (let i = 1; i < s.n; i++) {
+      const p = s.par[i], a = 2 * i - 1, b = a + 1, l = 0.25 * Math.hypot(s.x[i] - s.x[p], s.y[i] - s.y[p], s.z[i] - s.z[p]);
+      t.par[a] = 2 * p; t.par[b] = a; t.m[a] = t.m[b] = s.m[i]; t.e[a] = t.e[b] = s.e[i];
+      for (const c of ['x', 'y', 'z']) { t[c][a] = (s[c][p] + s[c][i]) / 2 + cloche(R) * l; t[c][b] = s[c][i]; }
+      for (const [u, v] of [['ca', 'cb'], ['qa', 'qb']]) { t[u][a] = s[u][i]; t[v][b] = s[v][i]; t[v][a] = t[u][b] = (s[u][i] + s[v][i]) / 2; }
+    }
+    s = t;
+  }
+  return s;
+}
+
+/* Réserve de formes, du long éclair ramifié à la petite étincelle. pas : longueur d'un tronçon ;
+   branche, lbranche, ordres : fréquence, longueur et profondeur des ramifications ; noeuds : taille
+   maximale ; repulsion, suivi, desordre : poids du canal chargé, du champ et du hasard. */
+const FORMES = (() => {
+  const R = hasard(2024), serie = (n, f) => Array.from({ length: n }, (_, i) => eclair(R, f(i)));
+  return {
+    long: serie(12, () => ({ cible: true, pas: 1 / 42, branche: 0.14, lbranche: 0.36, ordres: 2, noeuds: 210, repulsion: 0.35, suivi: 0.42, desordre: 0.7, casse: 1, finesse: 2 })),
+    moyen: serie(16, () => ({ cible: true, pas: 1 / 25, branche: 0.15, lbranche: 0.4, ordres: 2, noeuds: 95, repulsion: 0.35, suivi: 0.45, desordre: 0.78, casse: 1 })),
+    court: serie(14, () => ({ cible: true, pas: 1 / 14, branche: 0.12, lbranche: 0.36, ordres: 1, noeuds: 34, repulsion: 0.3, suivi: 0.5, desordre: 0.8, casse: 1 })),
+    aigrette: serie(14, i => ({ pas: 1 / 27, branche: 0.17, lbranche: 0.62, ordres: 3, noeuds: 165, departs: 1 + i % 3, repulsion: 0.6, suivi: 0.33, desordre: 0.62, casse: 0.6 })),
+    brin: serie(10, () => ({ pas: 1 / 14, branche: 0.16, lbranche: 0.6, ordres: 2, noeuds: 40, repulsion: 0.6, suivi: 0.33, desordre: 0.7, casse: 0.6 })),
+  };
+})();
+
+/* Trois façons de poser une forme dans le décor. (x,y,z) = repère de la forme */
+const rampant = (ch, u0, u1, a0, da, leve) => {     // colle à la surface d'un prolongement
+  const l = Math.abs(u1 - u0) * ch.long, p = 0.6 + mod(a0 * 7.3, 1);      // sommet de l'arche décalé
+  return (x, y, z, out) => {
+    const u = u0 + (u1 - u0) * x, r = ch.rayon(u);
+    return ch.autour(u, a0 + da * x + y * l / Math.max(r, 0.3), r + 0.035 + leve * Math.sin(Math.PI * Math.pow(borne(x), p)) + (z > 0 ? 0.75 : -0.12) * z * l, out);
+  };
+};
+const pont = (A, B, arche) => {                     // traverse le vide de A à B
+  const d = B.clone().sub(A), l = d.length(), [e, f] = perpendiculaires(d.clone().normalize());
+  return (x, y, z, out) => out.copy(A).addScaledVector(d, x).addScaledVector(e, y * l).addScaledVector(f, z * l).addScaledVector(arche, 4 * x * Math.max(0, 1 - x));
+};
+const jaillir = (A, dir, l) => {                    // part de A et meurt dans le milieu
+  const [e, f] = perpendiculaires(dir);
+  return (x, y, z, out) => out.copy(A).addScaledVector(dir, x * l).addScaledVector(e, y * l).addScaledVector(f, z * l);
+};
+const surSoma = (N, d0, d1, leve) => {              // court sur la surface du corps cellulaire
+  const ang = d0.angleTo(d1), s = Math.sin(ang) || 1, cote = d0.clone().cross(d1).normalize();
+  return (x, y, z, out) => {
+    out.copy(d0).multiplyScalar(Math.sin((1 - x) * ang) / s).addScaledVector(d1, Math.sin(x * ang) / s).addScaledVector(cote, y * ang).normalize();
+    return out.multiplyScalar(N.rayonSoma(out) + 0.04 + leve * Math.sin(Math.PI * borne(x)) + (z > 0 ? 1.6 : -0.25) * z * ang).add(N.C);
+  };
+};
+
+/* ============ 5. ÉCLAIRS : LE SCÉNARIO ============ */
+/* Groupes de lumière : 0 tête, 1-2 nœuds, 3 soma, 4 grands arcs, 5-9 synapses, 10-14 dendrites */
+const GROUPES = 15;
+function programmer(N, v) {
+  const R = hasard(5200 + v * 31), E = [], entre = (a, b) => a + (b - a) * R(), chocs = [];
+  const ajouter = (t, forme, carte, o = {}) => {
+    if (!o.sur && R() > REGLAGES.quantite) return;
+    const coups = [[0, 1]]; let tc = 0;             // rallumages successifs par le même canal
+    for (let k = 0, n = o.coups ?? Math.floor(R() * 2.6); k < n; k++) { tc += entre(0.05, 0.115); coups.push([tc, entre(0.45, 1)]); }
+    const monte = o.monte ?? entre(0.03, 0.06), a = carte(0, 0, 0, V()), b = carte(1, 0, 0, V());
+    E.push({ t, monte, vie: monte + tc + (o.traine ?? 0.2), coups, forme: FORMES[forme][Math.floor(R() * FORMES[forme].length)], carte,
+      f: o.f ?? 1, w: o.w ?? 0.007, te: o.te ?? R() * 0.75, g: o.g ?? 0, graine: R() * 60, a, b, l: borne(a.distanceTo(b), 0.5, 3), pos: null });
+  };
+
+  /* Dendrites : des arcs rampent avec le front du signal */
+  N.dendrites.forEach((ch, j) => {
+    const n = j ? 12 : 30;
+    for (let i = 0; i < n; i++) {
+      const u = (i + R()) / n, l = entre(1.2, 3.4) / ch.long;
+      ajouter(u * TPS.soma - 0.03, j ? 'court' : 'moyen', rampant(ch, borne(u - l * 0.4), borne(u + l * 0.6), R() * 6.283, entre(-1.5, 1.5), R() < 0.35 ? entre(0.15, 0.5) : 0),
+        { f: j ? 0.5 : 0.9, w: j ? 0.0055 : 0.007, g: 10 + j });
+    }
+  });
+
+  /* Soma : la charge monte de partout, puis tout converge vers l'axone */
+  const versSoma = x => { const d = direction(R); d.x = d.x * 0.35 + x; return d.normalize(); };
+  for (let i = 0; i < 46; i++) {
+    const k = i / 46, d0 = versSoma(mix(-1.1, 0.5, k)), d1 = d0.clone().addScaledVector(direction(R), 0.9).add(V(0.55, 0, 0)).normalize();
+    ajouter(mix(TPS.soma - 0.1, TPS.axone - 0.1, Math.pow(k, 0.8)), 'moyen', surSoma(N, d0, d1, R() < 0.4 ? entre(0.2, 0.7) : 0), { f: mix(0.55, 1.15, k), w: 0.009, g: 3 });
+  }
+  for (let i = 0; i < 9; i++) {                     // grande décharge vers le cône de l'axone
+    const d0 = versSoma(entre(-0.9, 0.1)), d1 = V(1, entre(-0.12, 0.12), entre(-0.12, 0.12)).normalize();
+    ajouter(TPS.axone - entre(0.02, 0.22), 'long', surSoma(N, d0, d1, entre(0.15, 0.9)), { f: 1.4, w: 0.012, g: 3, coups: 3, traine: 0.3, sur: true });
+  }
+  for (let i = 0; i < 6; i++) {
+    const d = versSoma(entre(-0.2, 0.5));
+    ajouter(TPS.axone - entre(0, 0.15), 'aigrette', jaillir(d.clone().multiplyScalar(N.rayonSoma(d) - 0.05).add(N.C), d, entre(1.8, 4)), { f: 1, w: 0.0085, g: 3, coups: 2 });
+  }
+  const racines = N.bosses.map(b => N.C.clone().addScaledVector(b, RAYON_SOMA + 1.1)), cone = racines[NB_SYN + 7];
+  for (let i = 0; i < 16; i++) {                    // arcs libres entre les prolongements, jusqu'au cône de l'axone
+    const k = i / 16, A = racines[Math.floor(R() * 12)].clone(), p = racines.filter(q => q !== cone && q.distanceTo(A) > 1 && q.distanceTo(A) < 6), B = k > 0.45 || !p.length ? cone : p[Math.floor(R() * p.length)];
+    if (A.distanceTo(B) < 1) continue;
+    const m = A.clone().add(B).multiplyScalar(0.5).sub(N.C), h = Math.max(0.2, RAYON_SOMA + 0.9 - m.length());
+    ajouter(mix(TPS.soma + 0.15, TPS.axone, k) + entre(-0.05, 0.05), 'long', pont(A.addScaledVector(direction(R), 0.3), B.clone().addScaledVector(direction(R), 0.3), m.normalize().multiplyScalar(h * entre(1, 1.4))),
+      { f: mix(0.8, 1.35, k), w: mix(0.008, 0.012, k), g: 3, coups: 2 + (R() < 0.4), monte: 0.07, traine: 0.28 });
+  }
+  chocs.push([TPS.axone - 0.1, N.C, 1]);
+
+  /* Axone : arcs autour de la tête du signal */
+  for (let i = 0; i < 88; i++) {
+    const u = (i + R()) / 88, l = entre(1.2, 3.8) / N.axone.long;
+    ajouter(N.tAxe(u) - 0.04, 'moyen', rampant(N.axone, borne(u - l * 0.35), borne(u + l * 0.65), R() * 6.283, entre(-1.3, 1.3), R() < 0.3 ? entre(0.15, 0.6) : 0), { f: 0.8, g: 0 });
+  }
+  /* Nœuds de Ranvier : conduction saltatoire, l'arc saute d'un nœud au suivant */
+  N.noeuds.forEach((n, i) => {
+    const tn = N.tAxe(n), g = 1 + i % 2, base = N.axone.en(n);
+    chocs.push([tn, base, 0.8]);
+    for (let k = 0; k < 4; k++) {
+      const a = R() * 6.283, p = N.axone.autour(n, a, 0.42), d = p.clone().sub(base).normalize().addScaledVector(N.axone.tangente(n), entre(-0.3, 0.6)).normalize();
+      ajouter(tn + entre(-0.02, 0.16), 'aigrette', jaillir(p, d, entre(1.5, 3.8)), { f: 1.15, w: 0.009, g, coups: 2, traine: 0.26 });
+    }
+    for (let k = 0; k < 7; k++) {
+      const l = entre(0.7, 1.6) / N.axone.long, a = R() * 6.283;
+      ajouter(tn + entre(-0.04, 0.22), 'court', rampant(N.axone, n - l * entre(0.3, 0.8), n + l * entre(0.3, 0.8), a, entre(-1, 1), entre(0.05, 0.35)), { f: 1.1, w: 0.007, g });
+    }
+    const m = N.noeuds[i + 1]; if (!m) return;
+    for (let k = 0; k < 4; k++) {
+      ajouter(tn + 0.02 + k * entre(0.09, 0.14), 'long', rampant(N.axone, n, m, R() * 6.283, entre(-1.4, 1.4), entre(0.1, 0.75)),
+        { f: 1.3, w: 0.0105, g, monte: entre(0.05, 0.09), coups: 2 + (R() < 0.5), traine: 0.28, sur: k === 0 });
+    }
+  });
+
+  /* Terminaisons : le signal se divise */
+  N.terminaisons.forEach((ch, j) => {
+    const n = j ? 9 : 24;
+    for (let i = 0; i < n; i++) {
+      const u = (i + R()) / n, l = entre(1.1, 3) / ch.long;
+      ajouter(mix(TPS.terminaisons, TPS.fente, u) - 0.03, j ? 'court' : 'moyen', rampant(ch, borne(u - l * 0.4), borne(u + l * 0.6), R() * 6.283, entre(-1.5, 1.5), R() < 0.35 ? entre(0.15, 0.5) : 0),
+        { f: j ? 0.55 : 0.9, w: j ? 0.0055 : 0.007, g: j ? 5 + j : 0 });
+    }
+  });
+
+  /* Fente synaptique : la décharge franchit le vide */
+  N.terminaisons.forEach((ch, j) => {
+    const ax = ch.tangente(1), O = ch.en(1), [e, f] = perpendiculaires(ax), g = 5 + j;
+    const rayon = a => e.clone().multiplyScalar(Math.cos(a)).addScaledVector(f, Math.sin(a));
+    const n = j ? 20 : 54, fin = TPS.cycle - TPS.fente + 0.1;
+    for (let i = 0; i < n; i++) {                   // canaux droits, de face à face
+      const t = TPS.fente - 0.12 + fin * Math.pow((i + R()) / n, 1.1), a = R() * 6.283, r = Math.sqrt(R()) * 0.74, d = rayon(a), d2 = rayon(a + entre(-0.5, 0.5));
+      ajouter(t, j ? 'court' : 'moyen', pont(O.clone().addScaledVector(d, r), O.clone().addScaledVector(ax, ECART).addScaledVector(d2, r * entre(0.6, 0.95)), d.clone().multiplyScalar(r * entre(0, 0.35))),
+        { f: j ? 0.8 : 1.1, w: 0.0055, g, coups: 1 + Math.floor(R() * 3), traine: 0.16 });
+    }
+    for (let i = 0; i < (j ? 5 : 18); i++) {        // arcs qui contournent, comme des lignes de champ
+      const a = R() * 6.283, d = rayon(a), d2 = rayon(a + entre(-0.4, 0.4)), s = entre(0.12, 0.9), s2 = entre(0.12, 0.8);
+      ajouter(TPS.fente + fin * entre(0, 0.92), 'moyen', pont(O.clone().addScaledVector(ax, -s).addScaledVector(d, R_BOUTON(s)), O.clone().addScaledVector(ax, ECART + s2).addScaledVector(d2, R_RECEPTEUR(s2)),
+        d.clone().add(d2).multiplyScalar(entre(0.06, 0.3))), { f: j ? 0.7 : 1, w: 0.0055, g, traine: 0.24 });
+    }
+    for (let i = 0; i < (j ? 2 : 7); i++) {         // aigrettes au bord du bouton
+      const d = rayon(R() * 6.283), s = entre(0.02, 0.4);
+      ajouter(TPS.fente + fin * entre(0, 0.8), 'brin', jaillir(O.clone().addScaledVector(ax, -s).addScaledVector(d, R_BOUTON(s) - 0.02), d.clone().addScaledVector(ax, entre(-0.4, 0.8)).normalize(), entre(0.7, 1.9)), { f: 0.9, w: 0.0045, g });
+    }
+    if (j < 2) chocs.push([TPS.fente + 0.02, O.clone().addScaledVector(ax, ECART / 2), j ? 0.4 : 0.9]);
+  });
+  for (let i = 0; i < 7; i++) {                     // grands arcs d'une synapse à l'autre
+    const j = Math.floor(R() * NB_SYN), k = (j + 1 + Math.floor(R() * (NB_SYN - 1))) % NB_SYN;
+    const A = N.terminaisons[j].en(1), B = N.terminaisons[k].en(1), d = B.clone().sub(A).normalize();
+    A.addScaledVector(N.terminaisons[j].tangente(1), -0.35).addScaledVector(d, 0.7); B.addScaledVector(N.terminaisons[k].tangente(1), -0.35).addScaledVector(d, -0.7);
+    ajouter(TPS.fente + entre(0.05, 0.95), 'long', pont(A, B, direction(R).multiplyScalar(entre(0.3, 1.1))), { f: 1.1, w: 0.009, g: 4, monte: 0.08, coups: 2, traine: 0.3 });
+  }
+
+  /* Décharges résiduelles dans le sillage */
+  for (let i = 0; i < 34; i++) {
+    const u = R(), l = entre(0.6, 1.6);
+    ajouter(N.tAxe(u) + entre(0.35, 1.5), 'court', rampant(N.axone, u, borne(u + l / N.axone.long), R() * 6.283, entre(-1, 1), 0), { f: 0.32, w: 0.0045, g: 0, te: 0.9, coups: 1 });
+  }
+  E.sort((a, b) => a.t - b.t);
+  return { E, chocs };
+}
+
+/* ============ 6. PARTICULES (trajectoires calculées par la carte graphique) ============ */
+function surface(ch, u, r, R) {   // point pris au hasard autour d'un chemin
+  const an = R() * 6.283, p = ch.autour(u, an, r);
+  return [p, p.clone().sub(ch.en(u)).normalize()];
+}
+const CARRE = [new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0], 3), [0, 1, 2, 2, 1, 3]];
+function instances(champs, n) {
+  const g = new THREE.InstancedBufferGeometry();
+  g.setAttribute('position', CARRE[0]); g.setIndex(CARRE[1]);
+  for (const [nom, [tab, k]] of Object.entries(champs)) g.setAttribute(nom, new THREE.InstancedBufferAttribute(new Float32Array(tab), k));
+  g.instanceCount = n; g.boundingSphere = new THREE.Sphere(V(L / 2), 70);
   return g;
 }
-/* Point pris au hasard à la surface d'un chemin */
-function surface(ch, u, r, R) {
-  const [a, b] = perpendiculaires(ch.tangente(u)), an = R() * 6.283;
-  const d = a.multiplyScalar(Math.cos(an)).addScaledVector(b, Math.sin(an));
-  return [ch.en(u).addScaledVector(d, r), d];
-}
 function faireEtincelles(N, v) {
-  const R = hasard(4000 + v), o = [], vel = [], inf = [];
-  for (let i = 0; i < REGLAGES.etincelles; i++) {
-    const q = R(); let p, d, t, vit = 3 + R() * R() * 13;
-    if (q < 0.42) {                       // gerbe à chaque nœud de Ranvier
+  const R = hasard(4000 + v), o = [], vel = [], inf = [], n = REGLAGES.etincelles;
+  for (let i = 0; i < n; i++) {
+    const q = R(); let p, d, t, vit = 2 + 15 * R() * R() * R();
+    if (q < 0.4) {                        // gerbe à chaque nœud de Ranvier
       const u = N.noeuds[Math.floor(R() * N.noeuds.length)];
-      [p, d] = surface(N.axone, u, 0.45, R); t = N.tAxe(u) + R() * R() * 0.25;
-    } else if (q < 0.55) {                // le long de l'axone
+      [p, d] = surface(N.axone, u, 0.45, R); t = N.tAxe(u) + R() * R() * 0.3;
+    } else if (q < 0.52) {                // le long de l'axone
       const u = R(); [p, d] = surface(N.axone, u, 0.9, R); t = N.tAxe(u); vit *= 0.6;
-    } else if (q < 0.66) {                // décharge du soma
-      d = direction(R); p = N.C.clone().addScaledVector(d, RAYON_SOMA); t = TPS.axone - 0.25 + R() * 0.35;
-    } else if (q < 0.76) {                // dendrites
+    } else if (q < 0.64) {                // décharge du soma
+      d = direction(R); p = N.C.clone().addScaledVector(d, N.rayonSoma(d)); t = TPS.axone - 0.25 + R() * 0.35;
+    } else if (q < 0.73) {                // dendrites
       const u = R(); [p, d] = surface(N.dendrites[Math.floor(R() * NB_SYN)], u, 0.35, R); t = u * TPS.soma; vit *= 0.6;
     } else {                              // fente synaptique
-      const ch = N.terminaisons[Math.floor(Math.pow(R(), 1.5) * NB_SYN)];
-      const ax = ch.tangente(1); [p, d] = surface(ch, 1, 0.35 + R() * 0.45, R);
+      const ch = N.terminaisons[Math.floor(Math.pow(R(), 1.6) * NB_SYN)], ax = ch.tangente(1);
+      [p, d] = surface(ch, 1, 0.3 + R() * 0.45, R);
       p.addScaledVector(ax, R() * ECART); t = TPS.fente + R() * (TPS.cycle - TPS.fente);
     }
-    d.addScaledVector(direction(R), 0.55).normalize().multiplyScalar(vit);
-    const vie = 0.25 + R() * 0.75, g = R();
-    for (const bout of [0, 1]) { o.push(p.x, p.y, p.z); vel.push(d.x, d.y, d.z); inf.push(t, vie, bout, g); }
+    d.addScaledVector(direction(R), 0.6).normalize().multiplyScalar(vit);
+    o.push(p.x, p.y, p.z); vel.push(d.x, d.y, d.z);
+    inf.push(t, R() < 0.2 ? 0.9 + R() * 1.1 : 0.2 + R() * 0.6, 0.5 + R() * R(), R());
   }
-  return geoAttr({ position: [o, 3], aV: [vel, 3], aI: [inf, 4] });
+  return instances({ aO: [o, 3], aV: [vel, 3], aI: [inf, 4] }, n);
 }
 function faireIons(N, v) {
   const R = hasard(7000 + v), o = [], f = [], inf = [], s = [];
@@ -351,7 +625,7 @@ function faireIons(N, v) {
       a = ch.en(1).addScaledVector(x, Math.cos(an) * r).addScaledVector(y, Math.sin(an) * r);
       b = ch.en(1).addScaledVector(ax, ECART).addScaledVector(x, Math.cos(an2) * r2).addScaledVector(y, Math.sin(an2) * r2);
       if (R() < 0.18) b.addScaledVector(direction(R), 1.6);
-      t = TPS.fente - 0.1 + R() * 0.75; vie = 0.55 + R() * 0.7; g = 1; taille *= 0.7;
+      t = TPS.fente - 0.1 + R() * 0.75; vie = 0.55 + R() * 0.7; g = 1; taille *= 0.6;
     } else {                              // ions qui traversent la membrane
       const u = R(), q = R(); let ch = N.axone, r = 0.9, d;
       if (q < 0.45) { t = N.tAxe(u); }
@@ -363,125 +637,231 @@ function faireIons(N, v) {
     }
     o.push(a.x, a.y, a.z); f.push(b.x, b.y, b.z); inf.push(t, vie, taille, R()); s.push(g);
   }
-  return geoAttr({ position: [o, 3], aF: [f, 3], aI: [inf, 4], aS: [s, 1] });
+  const geo = new THREE.BufferGeometry();
+  for (const [nom, tab, k] of [['position', o, 3], ['aF', f, 3], ['aI', inf, 4], ['aS', s, 1]]) geo.setAttribute(nom, new THREE.Float32BufferAttribute(tab, k));
+  geo.boundingSphere = new THREE.Sphere(V(L / 2), 70);
+  return geo;
 }
 
-/* ============ 5. SHADERS ============ */
-const BRUIT = /* glsl */`
-  float h31(vec3 p){ p = fract(p * .1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
-  float bruit(vec3 p){
-    vec3 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
-    return mix(mix(mix(h31(i), h31(i+vec3(1,0,0)), f.x), mix(h31(i+vec3(0,1,0)), h31(i+vec3(1,1,0)), f.x), f.y),
-               mix(mix(h31(i+vec3(0,0,1)), h31(i+vec3(1,0,1)), f.x), mix(h31(i+vec3(0,1,1)), h31(i+vec3(1,1,1)), f.x), f.y), f.z);
+/* ============ 7. SHADERS ============ */
+/* Bruit 3D précalculé : la valeur dans r, sa pente dans gba (relief gratuit) */
+const BRUIT3D = (() => {
+  const N = 64, C = 16, R = hasard(7), g = Float32Array.from({ length: C ** 3 }, () => R()), d = new Uint8Array(N ** 3 * 4);
+  const G = (x, y, z) => g[(z & 15) * 256 + (y & 15) * 16 + (x & 15)];
+  const w = f => f * f * f * (f * (f * 6 - 15) + 10), dw = f => 30 * f * f * (f * (f - 2) + 1);
+  for (let k = 0, o = 0; k < N; k++) for (let j = 0; j < N; j++) for (let i = 0; i < N; i++, o += 4) {
+    const x = i >> 2, y = j >> 2, z = k >> 2, fx = (i & 3) / 4, fy = (j & 3) / 4, fz = (k & 3) / 4, u = w(fx), v = w(fy), t = w(fz);
+    const a = G(x, y, z), b = G(x + 1, y, z), c = G(x, y + 1, z), e = G(x + 1, y + 1, z), a1 = G(x, y, z + 1), b1 = G(x + 1, y, z + 1), c1 = G(x, y + 1, z + 1), e1 = G(x + 1, y + 1, z + 1);
+    const x0 = mix(a, b, u), x1 = mix(c, e, u), x2 = mix(a1, b1, u), x3 = mix(c1, e1, u), y0 = mix(x0, x1, v), y1 = mix(x2, x3, v);
+    d[o] = mix(y0, y1, t) * 255;
+    d[o + 1] = 127.5 + 85 * dw(fx) * mix(mix(b - a, e - c, v), mix(b1 - a1, e1 - c1, v), t);
+    d[o + 2] = 127.5 + 85 * dw(fy) * mix(x1 - x0, x3 - x2, t);
+    d[o + 3] = 127.5 + 85 * dw(fz) * (y1 - y0);
   }
-  float crete(vec3 p){ return 1. - abs(2.*bruit(p) - 1.); }`;
+  const x = new THREE.Data3DTexture(d, N, N, N);
+  x.wrapS = x.wrapT = x.wrapR = THREE.RepeatWrapping; x.minFilter = x.magFilter = THREE.LinearFilter; x.unpackAlignment = 1; x.needsUpdate = true;
+  return x;
+})();
+const BRUIT = /* glsl */`
+  uniform sampler3D uBruit;
+  vec4 bruit4(vec3 p){ return texture(uBruit, p * .0625); }
+  float bruit(vec3 p){ return texture(uBruit, p * .0625).r; }
+  float crete(vec3 p){ return max(0., 1. - abs(2. * bruit(p) - 1.)); }`;
 const COULEURS = /* glsl */`
   const vec3 CYAN = vec3(.12,.82,1.), BLEU = vec3(.06,.26,1.), VIOLET = vec3(.48,.12,1.), FOND = vec3(.0035,.005,.017);
+  /* Couleur d'un plasma : gaine bleue ou violette, cœur presque blanc quand il est intense */
+  vec3 plasma(float I, float te){ return I * mix(mix(vec3(.08,.42,1.), vec3(.42,.13,1.), clamp(te, 0., 1.)), vec3(.74,.88,1.), smoothstep(.6, 9., I)); }
   float brume(float d){ return exp(-d*d*.00021); }`;
 
+const NL = 7;                             // lumières simultanées sur la matière
 const U = {                               // variables communes à tous les shaders
-  uOnde: { value: V() },                  // décalage circulaire du bruit : boucle parfaite
+  uBruit: { value: BRUIT3D },
   uPhase: { value: 0 },                   // 0 -> 2π sur la boucle
   uTete: { value: V() },                  // position de l'influx
   uLum: { value: 0 },                     // lumière émise par l'influx
-  uPx: { value: 1 },
+  uPx: { value: 1 },                      // pixels par unité, à une unité de distance
+  uEcran: { value: new THREE.Vector2(1, 1) },
   uCam: { value: V() },
+  uLa: { value: Array.from({ length: NL }, () => new THREE.Vector4()) },   // début de l'arc, intensité
+  uLb: { value: Array.from({ length: NL }, () => new THREE.Vector4()) },   // fin de l'arc, teinte
 };
-const avecCommuns = u => ({ ...U, uT: { value: 0 }, ...u });
+const avecCommuns = (u = {}) => ({ ...U, uT: { value: 0 }, ...u });
 
 const VS = /* glsl */`
   attribute float aT, aG; varying vec3 vP, vN, vW; varying float vT, vG;
   void main(){
     vP = position; vT = aT; vG = aG;
     vec4 w = modelMatrix * vec4(position, 1.); vW = w.xyz;
-    vN = normalize(mat3(modelMatrix) * normal);
+    vN = mat3(modelMatrix) * normal;
     gl_Position = projectionMatrix * viewMatrix * w;
   }`;
 const FS_DEBUT = /* glsl */`
-  uniform vec3 uOnde, uTete, uCam; uniform float uT, uLum, uFond;
+  uniform vec3 uCam; uniform float uT; uniform vec4 uLa[${NL}], uLb[${NL}];
   varying vec3 vP, vN, vW; varying float vT, vG;
   ${BRUIT}${COULEURS}
   /* Enveloppe du potentiel d'action : front raide, traîne qui s'éteint */
   float front(float d){ return d < 0. ? exp(d*18.) : exp(-d*7.); }
-  float traine(float d){ return d < 0. ? 0. : exp(-d*1.3) * smoothstep(0., .08, d); }
+  float traine(float d){ return d < 0. ? 0. : max(0., exp(-d*1.5) - .02) * smoothstep(0., .08, d); }
   /* Ce qui passe devant l'objectif se dissout au lieu de boucher la vue */
-  void dissoudre(float d){
-    if (d < 4.2 && smoothstep(1.6, 4.2, d) < h31(floor(vec3(gl_FragCoord.xy, 1.)))) discard;
+  float dissoudre(float d){
+    if (d > 4.4) return 1.;
+    vec3 q = fract(vec3(gl_FragCoord.xyx) * .1031); q += dot(q, q.yzx + 33.33);
+    float a = smoothstep(1.5, 4.4, d) + (fract((q.x + q.y) * q.z) - .5) * .25;
+    if (a < .06) discard;
+    return min(a, 1.);
+  }
+  /* Chaque éclair est un tube de lumière : on éclaire depuis son point le plus proche */
+  vec3 eclairer(vec3 N, vec3 E, vec3 matiere, float mouille){
+    vec3 s = vec3(0.);
+    for (int i = 0; i < ${NL}; i++){
+      float I = uLa[i].w; if (I <= 0.) continue;
+      vec3 a = uLa[i].xyz - vW, ab = uLb[i].xyz - uLa[i].xyz;
+      vec3 l = a + ab * clamp(-dot(a, ab) / (dot(ab, ab) + 1e-4), 0., 1.);
+      float d2 = dot(l, l); l *= inversesqrt(d2 + 1e-5);
+      float att = I / (.1 + d2) * (1. - smoothstep(40., 260., d2));
+      float nl = dot(N, l), sp = max(dot(N, normalize(l + E)), 0.); sp *= sp; sp *= sp; sp *= sp; sp *= sp;
+      s += mix(vec3(.16,.52,1.), vec3(.42,.3,1.), uLb[i].w) * att * (matiere * (max(nl, 0.) + .22 * max(1. - abs(nl), 0.)) + mouille * (sp * .16 + sp * sp * sp * sp));
+    }
+    return s;
+  }
+  /* Micro-décharges ramifiées à la surface. Elles changent de chemin par à-coups */
+  float rameaux(vec3 p, float t){
+    float k = floor(t), m = fract(t), s = 0.;
+    for (int i = 0; i < 2; i++){
+      vec3 o = vec3(.37, .71, .13) * (k + float(i)) * 3.1;
+      vec4 w = bruit4(p * .8 + o);
+      vec3 q = p * 1.6 + (w.gba - .5) * 2.4 + o;
+      float a = crete(q), b = crete(q * 2.3 + 5.2), c = crete(q * 5.1 + 1.7), v = smoothstep(.4, .7, w.r);
+      s += (i == 0 ? 1. - m : m) * v * (pow(a, 30.) + .8 * pow(b, 24.) * smoothstep(.5, .95, a) + .5 * pow(c, 16.) * smoothstep(.6, .97, b) * smoothstep(.3, .9, a));
+    }
+    return s;
   }`;
 
-const matCorps = new THREE.ShaderMaterial({
-  uniforms: avecCommuns({ uFond: { value: 0 } }), vertexShader: VS, fragmentShader: /* glsl */`
+const FS_CORPS = /* glsl */`
   ${FS_DEBUT}
   void main(){
-    vec3 E = uCam - vW; float dc = length(E); E /= dc; dissoudre(dc);
+    vec3 E = uCam - vW; float dc = length(E); E /= dc; float couvre = dissoudre(dc);
     vec3 N = normalize(vN);
     float gros = bruit(vP * .55), relief = .5;
-    if (uFond < .5) {                     // relief microscopique de la membrane
-      vec3 q = vP * 3.4; float e = .12, n0 = bruit(q) + .5*bruit(q*2.7);
-      vec3 g = vec3(bruit(q+vec3(e,0,0)) + .5*bruit((q+vec3(e,0,0))*2.7), bruit(q+vec3(0,e,0)) + .5*bruit((q+vec3(0,e,0))*2.7),
-                    bruit(q+vec3(0,0,e)) + .5*bruit((q+vec3(0,0,e))*2.7)) - n0;
-      N = normalize(N - g * 1.5 * smoothstep(40., 8., dc)); relief = n0 / 1.5;
-    }
-    float ndv = max(dot(N, E), 0.), bord = pow(1. - ndv, 2.6);
+    #ifndef LOINTAIN
+      vec4 g1 = bruit4(vP * 3.1), g2 = bruit4(vP * 8.7);      // relief microscopique de la membrane
+      vec3 grain = dc < 14. ? (bruit4(vP * 25.).gba - .5) * (1. - smoothstep(5., 14., dc)) : vec3(0.);
+      N = normalize(N - ((g1.gba - .5) * 1.1 + (g2.gba - .5) * .7) * (1. - smoothstep(7., 40., dc)) - grain * .65); relief = g1.r * .65 + g2.r * .35;
+    #endif
+    float ndv = clamp(dot(N, E), 0., 1.), bord = pow(1. - ndv, 2.6);
     vec3 teinte = mix(BLEU, VIOLET, smoothstep(.3, .75, gros));
     vec3 c = teinte * (.012 + .035 * relief) * (.45 + .55 * max(dot(N, normalize(vec3(-.2,.9,.35))), 0.));
-    c += mix(vec3(.05,.3,.75), vec3(.34,.16,.9), gros) * bord * .42;
+    c += mix(vec3(.05,.3,.75), vec3(.34,.16,.9), gros) * bord * .34;
 
-    /* Lumière projetée par l'influx sur tout ce qui l'entoure */
-    vec3 l = uTete - vW; float d2 = dot(l, l); l /= sqrt(d2) + .001;
-    float att = uLum / (1. + d2 * .16);
-    c += (vec3(.05,.33,.72) * max(dot(N, l) * .8 + .2, 0.) * (.5 + relief) + CYAN * pow(max(dot(N, normalize(l + E)), 0.), 40.) * .8) * att;
-
-    /* L'influx lui-même */
     float d = uT - vT, f = front(d), tr = traine(d);
-    float fil = pow(crete(vP * 2.1 + uOnde * 1.6), 9.) + .7 * pow(crete(vP * 4.7 - uOnde * 2.3), 11.);
-    c += mix(BLEU, CYAN, f*.7) * f * (.26 + 1.9 * fil + .7 * bord);
-    c += vec3(.12,.6,1.) * f * f * (.22 + .5 * vG);
-    c += mix(VIOLET, BLEU, fil) * tr * (.09 + 1.1 * fil + .4 * bord);
-    c += (vG > 1. ? CYAN : VIOLET) * min(vG, 2.) * (.025 + tr * .22) * (.4 + bord);
-    gl_FragColor = vec4(mix(FOND, c * mix(1., .55, uFond), brume(dc)), 1.);
-  }` });
+    #ifndef LOINTAIN
+      c += eclairer(N, E, mix(vec3(.05,.1,.2), vec3(.12,.07,.24), gros) * (.45 + relief), .5 + .5 * relief);
+      /* L'influx brille à l'intérieur : plus dense au centre du tube qu'au bord */
+      if (f + tr > .004){
+        float coeur = ndv * ndv * ndv, fil = rameaux(vP, uT * 11.); coeur *= coeur;
+        float flux = smoothstep(.32, .78, bruit(vP * 1.7 - vec3(uT * 4., 0., 0.)) * .65 + .35 * bruit(vP * 4.3 - vec3(uT * 7., 0., 0.)));
+        c += mix(BLEU, CYAN, f * .5) * f * (.06 + .8 * coeur * flux + .3 * bord);
+        c += vec3(.35,.7,1.) * f * f * coeur * flux * (1.1 + .6 * vG);
+        c += plasma(fil * (f * 9. + tr * 2.2), .35 + .5 * gros - f * .5);
+        c += mix(VIOLET, BLEU, relief) * tr * (.035 + .2 * bord + .08 * coeur);
+      }
+    #else
+      float r = crete(vP * 2.1);
+      c += mix(BLEU, CYAN, f) * f * (.4 + 2. * pow(r, 9.)) + mix(VIOLET, BLEU, r) * tr * (.1 + .7 * pow(r, 9.));
+    #endif
+    c += (vG > 1. ? CYAN : VIOLET) * min(vG, 2.) * (.022 + tr * .16) * (.4 + bord);
+    gl_FragColor = vec4(mix(FOND, c * ATTENUE, brume(dc)), couvre);
+  }`;
 
-const matGaine = new THREE.ShaderMaterial({
-  uniforms: avecCommuns({ uFond: { value: 0 } }), vertexShader: VS, transparent: true, fragmentShader: /* glsl */`
+const FS_GAINE = /* glsl */`
   ${FS_DEBUT}
   void main(){
-    vec3 E = uCam - vW; float dc = length(E); E /= dc; dissoudre(dc);
+    vec3 E = uCam - vW; float dc = length(E); E /= dc; float couvre = dissoudre(dc);
     vec3 N = normalize(vN);
-    float n = bruit(vP * 1.7), lam = bruit(vec3(vT * 95., n * 1.5, 1.)) * .6 + .4 * bruit(vP * vec3(2., 9., 9.));
-    float ndv = max(dot(N, E), 0.), bord = pow(1. - ndv, 2.2);
+    vec4 n4 = bruit4(vP * 1.7); float n = n4.r, lam = bruit(vec3(vT * 95., n * 1.5, 1.)) * .6 + .4 * bruit(vP * vec3(2., 9., 9.));
+    #ifndef LOINTAIN
+      N = normalize(N - (n4.gba - .5) * .35 - (bruit4(vP * vec3(3., 7., 7.)).gba - .5) * .3 * (1. - smoothstep(6., 30., dc)));
+    #endif
+    float ndv = clamp(dot(N, E), 0., 1.), bord = pow(1. - ndv, 2.2);
     vec3 c = mix(vec3(.012,.02,.075), vec3(.05,.025,.13), n) * (.4 + lam);
-    c += mix(vec3(.09,.28,.95), vec3(.42,.2,1.), n) * bord * (.3 + .35 * lam);
+    c += mix(vec3(.09,.28,.95), vec3(.42,.2,1.), n) * bord * (.26 + .3 * lam);
     c += vec3(.35,.45,.9) * pow(max(dot(N, normalize(vec3(-.2,.95,.3) + E)), 0.), 26.) * .16 * (.4 + lam);
-    vec3 l = uTete - vW; float d2 = dot(l, l); l /= sqrt(d2) + .001;
-    c += vec3(.06,.36,.85) * max(dot(N, l) * .7 + .3, 0.) * uLum / (1. + d2 * .16) * (.3 + lam);
-    float d = uT - vT, f = front(d * .8), tr = traine(d);
-    float fil = pow(crete(vP * 1.9 + uOnde * 2.1), 12.);
-    c += BLEU * f * (.22 + .8 * ndv * lam) + CYAN * f * fil * 2.2 + VIOLET * tr * (.1 + .8 * fil + .3 * bord);
-    float a = mix(clamp(.5 + .5 * bord + .12 * lam - .3 * f, 0., 1.), 1., uFond);
-    gl_FragColor = vec4(mix(FOND, c * mix(1., .55, uFond), brume(dc)), a);
-  }` });
+    float d = uT - vT, f = front(d * .8), tr = traine(d), a = 1.;
+    #ifndef LOINTAIN
+      c += eclairer(N, E, mix(vec3(.05,.09,.2), vec3(.1,.06,.2), n) * (.4 + lam), 1.3);
+      float fil = f + tr > .004 ? rameaux(vP * .8 + 3., uT * 9.) : 0.;
+      c += BLEU * f * (.1 + .4 * ndv * lam) + plasma(fil * (f * 6. + tr * 1.6), .5) + VIOLET * tr * (.05 + .1 * lam + .2 * bord);
+      a = clamp(.44 + .5 * bord + .14 * lam - .26 * f, 0., 1.);
+    #else
+      c += BLEU * f * .6 + VIOLET * tr * .3;
+    #endif
+    gl_FragColor = vec4(mix(FOND, c * ATTENUE, brume(dc)), a * couvre);
+  }`;
+const matiere = (fs, loin, attenue, o = {}) => new THREE.ShaderMaterial({ uniforms: avecCommuns(), vertexShader: VS, fragmentShader: fs, defines: { ATTENUE: attenue.toFixed(2), ...(loin ? { LOINTAIN: 1 } : {}) }, ...o });
+const matCorps = matiere(FS_CORPS, false, 1, { alphaToCoverage: true }), matGaine = matiere(FS_GAINE, false, 1, { transparent: true });
+const matCorpsLoin = matiere(FS_CORPS, true, 1, { alphaToCoverage: true }), matGaineLoin = matiere(FS_GAINE, true, 1);
+const matCorpsFond = matiere(FS_CORPS, true, 0.55), matGaineFond = matiere(FS_GAINE, true, 0.55);
 
 const ADD = { transparent: true, depthWrite: false, blending: THREE.AdditiveBlending };
 
-const matEtincelles = new THREE.ShaderMaterial({ ...ADD, uniforms: avecCommuns({}), vertexShader: /* glsl */`
-  attribute vec3 aV; attribute vec4 aI; uniform float uT; varying vec3 vC;
-  ${COULEURS}
+/* Un trait de lumière exact : le segment convolué par une gaussienne. Les segments
+   s'additionnent sans raccord visible, quelle que soit la forme de l'éclair. */
+const TRAIT_VS = /* glsl */`
+  uniform vec2 uEcran; uniform float uPx; varying vec2 vXY; varying vec3 vC; flat varying vec3 vS;
+  void trait(vec3 a, vec3 b, float large, vec3 ca, vec3 cb){
+    gl_Position = vec4(2., 2., 2., 1.); vXY = vec2(0.); vC = vec3(0.); vS = vec3(1., 1., 0.);
+    vec3 va = (viewMatrix * vec4(a, 1.)).xyz, vb = (viewMatrix * vec4(b, 1.)).xyz;
+    if (va.z > -.4 || vb.z > -.4) return;
+    float z = -.5 * (va.z + vb.z), k = 1. - .05 / z;           // légèrement devant la membrane
+    vec4 pa = projectionMatrix * vec4(va * k, 1.), pb = projectionMatrix * vec4(vb * k, 1.);
+    vec2 sa = pa.xy / pa.w * uEcran * .5, sb = pb.xy / pb.w * uEcran * .5, d = sb - sa;
+    float l = length(d), l3 = length(vb - va) * uPx / z, sv = min(large * uPx / z, .0026 * uEcran.y), s = max(sv, .6), ext = 3.1 * s;
+    vec2 dir = l > 1e-3 ? d / l : vec2(1., 0.);
+    vXY = vec2(position.x * (l * .5 + ext), position.y * ext) / s;
+    vec2 p = .5 * (sa + sb) + (dir * vXY.x + vec2(-dir.y, dir.x) * vXY.y) * s;
+    gl_Position = vec4(p / (uEcran * .5), mix(pa.z / pa.w, pb.z / pb.w, position.x * .5 + .5), 1.);
+    float proche = smoothstep(1.2, 3.2, z);
+    vS = vec3(l / s, l3 < 1e-4 ? 2.5066 : min(l3 / s, max(l / s * 2.5, .6)), sv / s * proche);
+    vC = mix(ca, cb, position.x * .5 + .5);
+  }`;
+const TRAIT_FS = /* glsl */`
+  varying vec2 vXY; varying vec3 vC; flat varying vec3 vS;
+  float cumul(float x){ return .5 + .5 * sign(x) * sqrt(max(0., 1. - exp(-.63662 * x * x))); }
+  void main(){
+    float g = max(0., exp(-.5 * vXY.y * vXY.y) - .008);
+    float h = vS.x < .35 ? .39894 * exp(-.5 * vXY.x * vXY.x) : (cumul(vXY.x + .5 * vS.x) - cumul(vXY.x - .5 * vS.x)) / vS.x;
+    gl_FragColor = vec4(vC * max(0., g * h * vS.y * vS.z), 1.);
+  }`;
+
+const matEclairs = new THREE.ShaderMaterial({ ...ADD, uniforms: { uEcran: U.uEcran, uPx: U.uPx }, vertexShader: /* glsl */`
+  attribute vec4 aA, aB, aS;              // début + intensité, fin + intensité, (largeur, teinte, graine, âge)
+  ${COULEURS}${TRAIT_VS}
+  vec3 derive(vec3 p){                    // le canal ondule en vieillissant (période d'un neurone, pour la boucle)
+    vec3 q = p * 1.8849556 + aS.z; float a = min(aS.w, .6);
+    return p + a * .16 * vec3(sin(q.y + a * 7.) + sin(q.z * 2.3), sin(q.z - a * 6.) + sin(q.x * 2.), sin(q.x + a * 5.) + sin(q.y * 2.5));
+  }
+  void main(){ trait(derive(aA.xyz), derive(aB.xyz), aS.x, plasma(aA.w, aS.y), plasma(aB.w, aS.y)); }`, fragmentShader: TRAIT_FS });
+
+const matEtincelles = new THREE.ShaderMaterial({ ...ADD, uniforms: avecCommuns(), vertexShader: /* glsl */`
+  attribute vec3 aO, aV; attribute vec4 aI; uniform float uT;
+  ${COULEURS}${TRAIT_VS}
+  vec3 vol(float a){                      // freinage, puis dérive tourbillonnante
+    float r = 3.2 + 3. * aI.w;
+    return aO + aV * (1. - exp(-r * a)) / r + a * .22 * vec3(sin(a*9. + aI.w*40.), cos(a*11. + aI.w*70.) - a * .8, sin(a*8. + aI.w*90.));
+  }
   void main(){
     float age = uT - aI.x, k = age / aI.y;
-    float a = max(age - aI.z * .055, 0.);
-    vec3 p = position + aV * (1. - exp(-5. * a)) / 5.;
-    p += vec3(sin(a*19. + aI.w*40.), cos(a*23. + aI.w*70.), sin(a*17. + aI.w*90.)) * .16 * a;
-    float vie = step(0., age) * step(k, 1.) * pow(max(1. - k, 0.), 1.6);
-    vC = mix(mix(CYAN, vec3(.75,.93,1.), aI.w * .7), VIOLET * 1.6, smoothstep(.1, .8, k)) * vie * 5. * (1. - .8 * aI.z);
-    gl_Position = vie > 0. ? projectionMatrix * modelViewMatrix * vec4(p, 1.) : vec4(2., 2., 2., 1.);
-  }`, fragmentShader: `varying vec3 vC; void main(){ gl_FragColor = vec4(vC, 1.); }` });
+    if (age < 0. || k > 1.){ gl_Position = vec4(2., 2., 2., 1.); vXY = vec2(0.); vC = vec3(0.); vS = vec3(1., 1., 0.); return; }
+    float I = 11. * pow(1. - k, 2.2) * (.7 + .5 * sin(age * 90. + aI.w * 50.));
+    vec3 c = plasma(I, .15 + k), c0 = vec3(0.);
+    trait((modelMatrix * vec4(vol(max(age - .034, 0.)), 1.)).xyz, (modelMatrix * vec4(vol(age), 1.)).xyz, .0048 * aI.z, c0, c);
+  }`, fragmentShader: TRAIT_FS });
 
 const DISQUE = /* glsl */`
   varying vec3 vC; void main(){ float r = length(gl_PointCoord - .5) * 2.; if (r > 1.) discard;
-  gl_FragColor = vec4(vC * (exp(-r*r*5.) - .0067), 1.); }`;
+  gl_FragColor = vec4(vC * max(0., exp(-r*r*5.) - .0067), 1.); }`;
 
-const matIons = new THREE.ShaderMaterial({ ...ADD, uniforms: avecCommuns({}), vertexShader: /* glsl */`
+const matIons = new THREE.ShaderMaterial({ ...ADD, uniforms: avecCommuns(), vertexShader: /* glsl */`
   attribute vec3 aF; attribute vec4 aI; attribute float aS; uniform float uT, uPx; varying vec3 vC;
   ${COULEURS}
   void main(){
@@ -489,70 +869,99 @@ const matIons = new THREE.ShaderMaterial({ ...ADD, uniforms: avecCommuns({}), ve
     vec3 p = mix(position, aF, e);
     float s = aS > .5 ? .13 : .3;
     p += vec3(sin(age*5. + aI.w*50.), cos(age*6. + aI.w*80.), sin(age*4. + aI.w*30.)) * s * sin(clamp(k,0.,1.) * 3.1416);
-    float vie = step(0., age) * step(k, 1.) * smoothstep(0., .12, k) * smoothstep(1., .55, k);
-    vec3 trans = mix(vec3(.95,.25,1.), CYAN, smoothstep(.3, .95, k + aI.w * .2 - .1));
-    vC = (aS > .5 ? trans * .8 : mix(CYAN, VIOLET, aI.w) * .9) * vie;
+    float vie = step(0., age) * step(k, 1.) * smoothstep(0., .12, k) * (1. - smoothstep(.55, 1., k));
+    vec3 trans = mix(vec3(.75,.18,1.), CYAN, smoothstep(.3, .95, k + aI.w * .2 - .1));
+    vC = (aS > .5 ? trans * .9 : mix(CYAN, VIOLET, aI.w) * 1.3) * vie;
     vec4 mv = modelViewMatrix * vec4(p, 1.);
     gl_Position = vie > 0. ? projectionMatrix * mv : vec4(2., 2., 2., 1.);
-    gl_PointSize = clamp(aI.z * 2.6 * uPx / -mv.z, 1.2, 60.);
+    gl_PointSize = clamp(aI.z * 1.35 * uPx / -mv.z, 1.4, 40.);
   }`, fragmentShader: DISQUE });
 
-/* ============ 6. SCÈNE ============ */
+/* Plasma dans la fente : volume traversé pas à pas, colonnes de décharge et couronne */
+const matPlasma = new THREE.ShaderMaterial({ ...ADD, uniforms: { uBruit: U.uBruit, uCam: U.uCam, uT: { value: 0 }, uF: { value: 0 }, uInv: { value: new THREE.Matrix4() } },
+  vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+  fragmentShader: /* glsl */`varying vec3 vP; uniform vec3 uCam; uniform mat4 uInv; uniform float uT, uF; ${BRUIT}
+  void main(){
+    vec3 o = (uInv * vec4(uCam, 1.)).xyz, r = normalize(vP - o), p = vP;
+    vec3 q = fract(vec3(gl_FragCoord.xyx) * .1031); q += dot(q, q.yzx + 33.33);
+    /* Entrée et sortie du rayon dans le cylindre : les pas se partagent exactement cette longueur */
+    float A = dot(r.yz, r.yz), B = dot(o.yz, r.yz), D = B * B - A * (dot(o.yz, o.yz) - 1.44); if (D <= 0.) discard;
+    vec2 e1 = (-B + vec2(-1., 1.) * sqrt(D)) / A, e2 = (vec2(-.6, .6) * sign(r.x) - o.x) / (abs(r.x) < 1e-4 ? 1e-4 : r.x);
+    float t0 = max(max(e1.x, e2.x), 0.), t1 = min(e1.y, e2.y); if (t1 <= t0) discard;
+    float DT = (t1 - t0) / 14.; p = o + r * (t0 + DT * fract((q.x + q.y) * q.z));
+    vec3 s = vec3(0.);
+    for (int i = 0; i < 14; i++){
+      float R = length(p.yz), x = abs(p.x);
+      float s0 = 1. - max(x - ${(ECART / 2).toFixed(3)}, 0.) / .45, Rb = R / (p.x < 0. ? .82 : .72);
+      if (x > ${(ECART / 2).toFixed(3)} && s0 * s0 * s0 * s0 + Rb * Rb * Rb * Rb < 1.) break;      // surface du bouton ou du récepteur
+      vec3 w = bruit4(p * vec3(.8, 2.2, 2.2) + vec3(uT * 2., 0., uT)).gba - .5;
+      float col = pow(crete(vec3(p.x * .5 + uT * 5., p.yz * 5.5 + w.yz * 1.6)), 9.);
+      float dans = 1. - smoothstep(.45, .86, R), couronne = exp(-pow((R - .8) * 6., 2.)) * (1. - smoothstep(.3, .55, x));
+      float n = bruit(p * 4.2 + vec3(0., uT * 3., -uT * 2.));
+      float e = dans * (.10 + 1.5 * col * (.4 + n) + .5 * smoothstep(.28, .42, x)) + couronne * (.05 * n + 1.1 * pow(crete(vec3(p.x * .8 - uT * 4., p.yz * 4. - w.yz)), 8.));
+      s += DT * 9. * (1. - smoothstep(1., 1.2, R)) * mix(vec3(.38,.14,1.), vec3(.12,.42,1.), smoothstep(.12, .42, x) * .8 + .35 * col) * e;
+      p += r * DT;
+    }
+    gl_FragColor = vec4(s * uF * .2, 1.);
+  }` });
+
+/* ============ 8. SCÈNE ============ */
 const rendu = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
-rendu.toneMapping = THREE.ACESFilmicToneMapping;
-rendu.toneMappingExposure = 1;
+rendu.toneMapping = THREE.NoToneMapping; rendu.outputColorSpace = THREE.LinearSRGBColorSpace; rendu.info.autoReset = false;
 document.body.appendChild(rendu.domElement);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 400);
 
-const FINS = [0, 1, 2].map(v => construireNeurone(v, true));
+const PRES = [0, 1, 2].map(v => construireNeurone(v, true));
 const LOIN = [0, 1, 2].map(v => construireNeurone(v, false));
+const SCENARIO = PRES.map(programmer);
 
 /* Un emplacement = un neurone affiché. Sa géométrie change selon son numéro */
-function emplacement(avecParticules, fond) {
+function emplacement(banque, mats) {
   const g = new THREE.Group(); g.userData.t = 0;
-  const pieces = [new THREE.Mesh(undefined, matCorps), new THREE.Mesh(undefined, matGaine)];
-  if (avecParticules) pieces.push(new THREE.LineSegments(undefined, matEtincelles), new THREE.Points(undefined, matIons));
-  pieces.forEach((m, i) => {
+  const pieces = mats.map((mat, i) => {
+    const m = new (i === 3 ? THREE.Points : THREE.Mesh)(undefined, mat);
     m.renderOrder = i;
-    m.onBeforeRender = () => {
-      m.material.uniforms.uT.value = g.userData.t;
-      if (m.material.uniforms.uFond) m.material.uniforms.uFond.value = fond;
-      m.material.uniformsNeedUpdate = true;
-    };
-    g.add(m);
+    m.onBeforeRender = () => { mat.uniforms.uT.value = g.userData.t; mat.uniformsNeedUpdate = true; };
+    g.add(m); return m;
   });
   scene.add(g);
-  return { g, pieces, poser(banque, v, t) {
+  return { g, poser(v, t) {
     const n = banque[v]; g.userData.t = t;
     [n.corps, n.gaine, n.etincelles, n.ions].forEach((geo, i) => { if (pieces[i]) pieces[i].geometry = geo; });
+    for (let i = 2; i < pieces.length; i++) pieces[i].visible = t > -0.3 && t < TPS.cycle + 3;
   } };
 }
-const principaux = Array.from({ length: 6 }, () => emplacement(true, 0));
+const principaux = [-1, 0, 1, 2, 3].map(j => j < 2 ? emplacement(PRES, [matCorps, matGaine, matEtincelles, matIons]) : emplacement(LOIN, [matCorpsLoin, matGaineLoin]));
 
 /* Réseau d'arrière-plan : d'autres chaînes, parcourues par leurs propres influx */
 const Rf = hasard(77);
 const chaines = Array.from({ length: REGLAGES.chainesDeFond }, (_, i) => {
   const a = i / REGLAGES.chainesDeFond * 6.283 + Rf() * 0.5, r = 32 + Rf() * 26;
   return { y: Math.cos(a) * r, z: Math.sin(a) * r, x: Rf() * L, sens: i % 2 ? -1 : 1, rot: Rf() * 6.283,
-    ph: Rf() * T, places: Array.from({ length: 5 }, () => emplacement(false, 1)) };
+    ph: Rf() * T, places: Array.from({ length: 5 }, () => emplacement(LOIN, [matCorpsFond, matGaineFond])) };
 });
 
 /* Poussière en suspension, enroulée autour de la caméra */
 {
   const n = 1500, R = hasard(5), p = [], q = [];
   for (let i = 0; i < n; i++) { p.push(R() * 60, R() * 60, R() * 60); q.push(R(), R(), R() < 0.03 ? 0.5 + R() * 0.5 : 0.04 + R() * 0.07); }
-  const g = geoAttr({ position: [p, 3], aQ: [q, 3] });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setAttribute('aQ', new THREE.Float32BufferAttribute(q, 3));
   const m = new THREE.Points(g, new THREE.ShaderMaterial({ ...ADD, uniforms: U, vertexShader: /* glsl */`
-    attribute vec3 aQ; uniform vec3 uCam, uTete; uniform float uPhase, uPx, uLum; varying vec3 vC;
+    attribute vec3 aQ; uniform vec3 uCam, uTete; uniform float uPhase, uPx, uLum; uniform vec4 uLa[${NL}], uLb[${NL}]; varying vec3 vC;
     ${COULEURS}
     void main(){
       vec3 p = position + vec3(sin(uPhase + aQ.x*6.3), cos(uPhase*2. + aQ.y*6.3), sin(uPhase + aQ.y*9.)) * 1.2;
       p = mod(p - uCam, 60.) - 30.; float d = length(p); vec3 w = p + uCam;
-      vec3 l = uTete - w; float att = uLum / (1. + dot(l,l) * .05);
-      float b = smoothstep(30., 14., d) * smoothstep(1.5, 5., d) * (.6 + .4 * sin(uPhase * floor(3. + aQ.x*9.) + aQ.y*6.3));
+      vec3 l = uTete - w; float att = uLum / (1. + dot(l,l) * .05), eclat = 0.;
+      for (int i = 1; i < ${NL}; i++){       // chaque éclair fait scintiller les grains autour de lui
+        vec3 a = uLa[i].xyz - w, ab = uLb[i].xyz - uLa[i].xyz; a += ab * clamp(-dot(a, ab) / (dot(ab, ab) + 1e-4), 0., 1.);
+        eclat += uLa[i].w / (1. + dot(a, a) * .6);
+      }
+      float b = (1. - smoothstep(14., 30., d)) * smoothstep(1.5, 5., d) * (.6 + .4 * sin(uPhase * floor(3. + aQ.x*9.) + aQ.y*6.3));
       float flou = step(.3, aQ.z);
-      vC = mix(BLEU, VIOLET, aQ.y) * b * (mix(.55, .035, flou) + att * mix(1.6, .14, flou));
+      vC = b * (mix(BLEU, VIOLET, aQ.y) * (mix(.55, .035, flou) + att * mix(1.6, .14, flou)) + vec3(.45,.7,1.) * eclat * mix(.9, .05, flou));
       vec4 mv = viewMatrix * vec4(w, 1.); gl_Position = projectionMatrix * mv;
       gl_PointSize = clamp(aQ.z * 2.2 * uPx / max(-mv.z, .1), 1., 120.);
     }`, fragmentShader: DISQUE }));
@@ -564,17 +973,25 @@ const chaines = Array.from({ length: REGLAGES.chainesDeFond }, (_, i) => {
   const m = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 24), new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, uniforms: U,
     vertexShader: `varying vec3 vD; void main(){ vD = position; gl_Position = projectionMatrix * viewMatrix * vec4(position + cameraPosition, 1.); }`,
-    fragmentShader: /* glsl */`varying vec3 vD; uniform vec3 uOnde; ${BRUIT}${COULEURS}
-      void main(){ vec3 d = normalize(vD), q = d * 2.4 + uOnde * .05;
+    fragmentShader: /* glsl */`varying vec3 vD; uniform float uPhase; ${BRUIT}${COULEURS}
+      void main(){ vec3 d = normalize(vD), q = d * 2.4 + vec3(cos(uPhase), sin(uPhase), 0.) * .2;
         float n = bruit(q) * .55 + bruit(q*2.3) * .3 + bruit(q*5.) * .15; n = smoothstep(.4, .85, n);
         gl_FragColor = vec4(FOND + mix(vec3(.004,.016,.06), vec3(.026,.007,.06), bruit(q*1.3+7.)) * n, 1.); }` }));
   m.frustumCulled = false; m.renderOrder = -1; scene.add(m);
 }
 
-/* ============ 7. L'INFLUX : où est-il à l'instant t ? ============ */
+/* Volumes de plasma, un par synapse */
+const plasmas = Array.from({ length: NB_SYN }, () => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(1.2, 2.4, 2.4), matPlasma); let f = 0;
+  m.renderOrder = 4; m.matrixAutoUpdate = false;
+  m.onBeforeRender = () => { const u = matPlasma.uniforms; u.uF.value = m.userData.f; u.uT.value = m.userData.t; u.uInv.value.copy(m.matrixWorld).invert(); matPlasma.uniformsNeedUpdate = true; };
+  scene.add(m); return m;
+});
+
+/* ============ 9. L'INFLUX : où est-il à l'instant t ? ============ */
 /* Renvoie les têtes actives : 5 dans les dendrites, 1 dans l'axone, 5 aux synapses */
 function influx(t) {
-  const i = Math.floor(t / TPS.cycle), u = t - i * TPS.cycle, N = FINS[mod(i, K)];
+  const i = Math.floor(t / TPS.cycle), u = t - i * TPS.cycle, N = PRES[mod(i, K)];
   const dx = V(i * L), r = { i, u, N, dx, tetes: [], phase: '', k: 0 };
   const place = p => p.add(dx);
   if (u < TPS.soma) { r.phase = 'dendrites'; r.k = u / TPS.soma; r.tetes = N.dendrites.map(c => place(c.en(r.k))); }
@@ -591,7 +1008,8 @@ function influx(t) {
   return r;
 }
 
-/* ============ 8. CAMÉRA ============ */
+/* ============ 10. CAMÉRA ============ */
+const calme = matchMedia('(prefers-reduced-motion: reduce)');
 /* instant, distance, recul derrière le signal, regard en avant */
 const PLANS = [[0, 5.4, 0.6, 0.6], [0.9, 12, 3, 2], [1.7, 16, 3, 1.5], [2.6, 12, 6, 3], [3.8, 6.5, 7, 5], [5.2, 9, 5, 4], [6.3, 12, 2, 2], [7.1, 5, 0.4, 0.3], [8, 5.4, 0.6, 0.6]];
 function planBrut(t) {
@@ -600,7 +1018,7 @@ function planBrut(t) {
   const a = PLANS[j], b = PLANS[j + 1], k = borne((u - a[0]) / (b[0] - a[0]));
   return [s.tetes[0].x, s.tetes[0].y, s.tetes[0].z, mix(a[1], b[1], k), mix(a[2], b[2], k), mix(a[3], b[3], k)];
 }
-function placerCamera(t) {
+function placerCamera(t, secousse) {
   const m = [0, 0, 0, 0, 0, 0]; let tot = 0;
   for (let j = -8; j <= 8; j++) {         // moyenne glissante : mouvement toujours doux
     const w = Math.exp(-j * j / 22), p = planBrut(t + j * 0.085); tot += w;
@@ -610,211 +1028,228 @@ function placerCamera(t) {
   const ang = 0.9 + w + 0.55 * Math.sin(w * 3 + 1), large = Math.max(1, Math.pow(1.45 / camera.aspect, 0.75));
   const r = dist * large;
   camera.position.set(x - recul * large + 0.12 * Math.sin(w * 7), y + Math.cos(ang) * r + 0.1 * Math.sin(w * 11), z + Math.sin(ang) * r + 0.1 * Math.sin(w * 9 + 2));
-  camera.up.set(0.12 * Math.sin(w * 2), -Math.sin(ang - 1.2) * 0.25 + 1, 0.3 * Math.sin(w)).normalize();
-  /* Évite que la verticale s'aligne avec le regard quand la caméra passe au-dessus */
   const cible = V(x + avant, y, z), vue = cible.clone().sub(camera.position).normalize();
   const cote = V(1, 0, 0).addScaledVector(vue, -vue.x).normalize();   // l'axone file toujours vers la droite
   camera.up.copy(cote).cross(vue).applyAxisAngle(vue, 0.32 * Math.sin(w * 2 + 0.6));
+  if (secousse && !calme.matches) cible.add(V(Math.sin(t * 71), Math.sin(t * 83 + 1), Math.sin(t * 67 + 2)).multiplyScalar(secousse * dist * 0.006));
   camera.lookAt(cible);
   U.uCam.value.copy(camera.position);
 }
 
-/* ============ 9. ARCS ÉLECTRIQUES ============ */
-const MAX_ARCS = 150, PTS = 30;
-const arcs = (() => {
-  const nb = MAX_ARCS * PTS * 2, pos = new Float32Array(nb * 3), col = new Float32Array(nb * 3), bord = new Float32Array(nb * 2), idx = [];
-  for (let a = 0; a < MAX_ARCS; a++) for (let i = 0; i < PTS; i++) {
-    const v = (a * PTS + i) * 2; bord.set([-1, i / (PTS - 1), 1, i / (PTS - 1)], v * 2);
-    if (i < PTS - 1) idx.push(v, v + 1, v + 2, v + 2, v + 1, v + 3);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
-  g.setAttribute('aC', new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage));
-  g.setAttribute('aB', new THREE.BufferAttribute(bord, 2)); g.setIndex(idx);
-  const m = new THREE.Mesh(g, new THREE.ShaderMaterial({ ...ADD, side: THREE.DoubleSide,
-    vertexShader: `attribute vec3 aC; attribute vec2 aB; varying vec3 vC; varying vec2 vB; void main(){ vC = aC; vB = aB; gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.); }`,
-    fragmentShader: `varying vec3 vC; varying vec2 vB; void main(){ float x = abs(vB.x);
-      float coeur = smoothstep(.3, .05, x), halo = pow(1. - x, 2.5) * .3;
-      gl_FragColor = vec4((mix(vC, vec3(1.2), .2) * coeur + vC * halo) * smoothstep(0., .06, vB.y) * smoothstep(1., .9, vB.y), 1.); }` }));
-  m.frustumCulled = false; m.renderOrder = 6; scene.add(m);
+/* ============ 11. ÉCLAIRS : ALLUMAGE ============ */
+const MAX_TRAITS = 20000;
+const tampon = new THREE.InstancedInterleavedBuffer(new Float32Array(MAX_TRAITS * 12), 12).setUsage(THREE.DynamicDrawUsage);
+const traits = new THREE.InstancedBufferGeometry();
+traits.setAttribute('position', CARRE[0]); traits.setIndex(CARRE[1]);
+['aA', 'aB', 'aS'].forEach((n, i) => traits.setAttribute(n, new THREE.InterleavedBufferAttribute(tampon, 4, i * 4)));
+{ const m = new THREE.Mesh(traits, matEclairs); m.frustumCulled = false; m.renderOrder = 6; scene.add(m); }
+const cumulL = new Float32Array(2 * GROUPES * 9);   // lumière par groupe : A, B, teinte, flux, lissage
 
-  let n = 0; const P = Array.from({ length: PTS }, () => V()), tg = V(), vers = V(), cote = V();
-  return {
-    vider() { n = 0; },
-    /* Éclair de a vers b : trois échelles de zigzag, courbé par « arche » */
-    tracer(a, b, amp, larg, force, c, R, arche, branches = 0) {
-      if (n >= MAX_ARCS) return;
-      const ax = b.clone().sub(a).normalize(), [e1, e2] = perpendiculaires(ax), bruits = [];
-      for (const f of [4, 9, 23]) bruits.push([f, Array.from({ length: f + 2 }, () => [R() * 2 - 1, R() * 2 - 1])]);
-      for (let i = 0; i < PTS; i++) {
-        const u = i / (PTS - 1), s = Math.sin(u * Math.PI); let x = 0, y = 0, k = 1;
-        for (const [f, h] of bruits) {
-          const q = u * f, j = Math.floor(q), r = q - j;
-          x += mix(h[j][0], h[j + 1][0], r) * k; y += mix(h[j][1], h[j + 1][1], r) * k; k *= 0.62;
-        }
-        const e = amp * Math.pow(s, 0.6);
-        P[i].lerpVectors(a, b, u).addScaledVector(e1, x * e).addScaledVector(e2, y * e);
-        if (arche) P[i].addScaledVector(arche, s);
-      }
-      for (let i = 0; i < PTS; i++) {
-        tg.subVectors(P[Math.min(PTS - 1, i + 1)], P[Math.max(0, i - 1)]);
-        vers.subVectors(camera.position, P[i]); cote.crossVectors(tg, vers).normalize().multiplyScalar(larg);
-        const o = (n * PTS + i) * 6;
-        pos[o] = P[i].x - cote.x; pos[o + 1] = P[i].y - cote.y; pos[o + 2] = P[i].z - cote.z;
-        pos[o + 3] = P[i].x + cote.x; pos[o + 4] = P[i].y + cote.y; pos[o + 5] = P[i].z + cote.z;
-        for (let q = 0; q < 6; q += 3) { col[o + q] = c.r * force; col[o + q + 1] = c.g * force; col[o + q + 2] = c.b * force; }
-      }
-      n++;
-      const l = a.distanceTo(b);
-      for (let k = 0; k < branches; k++) {
-        const p = P[4 + Math.floor(R() * (PTS - 8))].clone();
-        this.tracer(p, p.clone().addScaledVector(direction(R).addScaledVector(ax, 0.6), l * (0.2 + R() * 0.3)), amp * 0.5, larg * 0.6, force * 0.6, c, R);
-      }
-    },
-    envoyer() { g.setDrawRange(0, n * (PTS - 1) * 6); g.attributes.position.needsUpdate = true; g.attributes.aC.needsUpdate = true; },
+function allumer(t, s) {
+  const D = tampon.array, P = V(); let k = 0; cumulL.fill(0);
+  const point = (p, dx, I, w, te) => {
+    if (k >= MAX_TRAITS || I < 0.05) return;
+    const o = k++ * 12; D[o] = D[o + 4] = p.x + dx; D[o + 1] = D[o + 5] = p.y; D[o + 2] = D[o + 6] = p.z;
+    D[o + 3] = D[o + 7] = I; D[o + 8] = w; D[o + 9] = te; D[o + 10] = 0; D[o + 11] = 0;
   };
-})();
-const C_CYAN = new THREE.Color(0.14, 0.75, 1), C_BLEU = new THREE.Color(0.1, 0.35, 1), C_VIOLET = new THREE.Color(0.5, 0.12, 1);
-const couleurArc = R => { const q = R(); return q < 0.5 ? C_CYAN : q < 0.78 ? C_BLEU : C_VIOLET; };
-
-/* Arc qui rampe à la surface d'un prolongement, autour du signal */
-function arcRampant(ch, dx, u, etendue, r, R, force) {
-  const a = borne(u + (R() - 0.65) * etendue / ch.long), b = borne(a + (R() - 0.4) * etendue / ch.long);
-  const [p, d] = surface(ch, a, r, R), [q, d2] = surface(ch, b, r, R);
-  arcs.tracer(p.add(dx), q.add(dx), 0.22, 0.045, force * (0.4 + R()), couleurArc(R), R, d.add(d2).multiplyScalar(0.25 + R() * 0.7), R() < 0.35 ? 1 : 0);
-}
-/* Arc libre qui jaillit dans le vide */
-function arcLibre(p, d, long, R, force) {
-  const q = p.clone().addScaledVector(d.clone().addScaledVector(direction(R), 0.6).normalize(), long * (0.4 + R()));
-  arcs.tracer(p, q, long * 0.16, 0.04, force * (0.4 + R()), couleurArc(R), R, null, R() < 0.5 ? 2 : 0);
-}
-
-const calme = matchMedia('(prefers-reduced-motion: reduce)');
-function electricite(t, s) {
-  arcs.vider();
-  const R = hasard(Math.floor(t * (calme.matches ? 7 : 20)) * 7919 + 13), { N, dx, u, k } = s;
-  if (s.phase === 'dendrites') {
-    N.dendrites.forEach((c, j) => { for (let i = 0; i < (j ? 4 : 7); i++) arcRampant(c, dx, k, 2.6, 0.36, R, 3); });
-  } else if (s.phase === 'soma') {        // la charge monte puis se décharge dans l'axone
-    const O = N.C.clone().add(dx);
-    for (let i = 0; i < 8 + k * 26; i++) {
-      const d = direction(R).add(V(mix(-0.9, 0.9, k), 0, 0)).normalize(), e = d.clone().addScaledVector(direction(R), 0.75).normalize();
-      arcs.tracer(O.clone().addScaledVector(d, RAYON_SOMA * 1.05), O.clone().addScaledVector(e, RAYON_SOMA * 1.05), 0.26, 0.05,
-        (1.6 + 2.6 * k) * (0.4 + R()), couleurArc(R), R, d.add(e).multiplyScalar(0.4 + R() * 0.5), 1);
-    }
-  } else if (s.phase === 'axone') {
-    for (let i = 0; i < 9; i++) arcRampant(N.axone, dx, k, 3, 0.95, R, 2.6);
-    const nd = N.noeuds;                  // conduction saltatoire : l'arc saute de nœud en nœud
-    for (let i = 0; i < nd.length - 1; i++) if (k > nd[i] && k < nd[i + 1]) {
-      const x = (k - nd[i]) / (nd[i + 1] - nd[i]);
-      for (let j = 0; j < 3; j++) {
-        const [p, d] = surface(N.axone, nd[i], 0.5, R), q = surface(N.axone, Math.min(nd[i + 1], k + 0.04), 0.5, R)[0];
-        arcs.tracer(p.add(dx), q.add(dx), 0.4, 0.06, 3.4 * (1 - x * 0.6) * (0.5 + R()), j ? C_BLEU : C_CYAN, R, d.multiplyScalar(0.8 + R() * 0.6), 1);
+  for (let e = 0; e < 2; e++) {           // le neurone en cours et le précédent, encore chaud
+    const i = s.i - e, u = t - i * TPS.cycle, dx = i * L, { E } = SCENARIO[mod(i, K)];
+    for (const a of E) {
+      const age = u - a.t; if (age < 0) break; if (age > a.vie) continue;
+      const f = a.forme, n = f.n;
+      if (!a.pos) {                       // forme posée dans le décor à son premier allumage
+        a.pos = new Float32Array(n * 3);
+        for (let j = 0; j < n; j++) { a.carte(f.x[j], f.y[j], f.z[j], P); a.pos[j * 3] = P.x; a.pos[j * 3 + 1] = P.y; a.pos[j * 3 + 2] = P.z; }
       }
+      const p = a.pos, fin = 1 - lisse(a.vie * 0.72, a.vie, age), force = a.f * fin * REGLAGES.eclairs;
+      let canal = 0, branche = 0, lueur = 0, tete = 2;
+      if (age < a.monte) { tete = age / a.monte * 1.04; canal = branche = 0.9; lueur = 0.12 * tete; }
+      else {                              // allumage, puis rallumages par le même canal
+        const b = age - a.monte;
+        for (const [tc, A] of calme.matches ? a.coups.slice(0, 1) : a.coups) if (b >= tc) { const d = b - tc; canal += A * Math.exp(-d / (calme.matches ? 0.16 : 0.055)); lueur += A * Math.exp(-d / 0.15); branche += (tc ? 0.16 : 1) * A * Math.exp(-d / 0.06); }
+        canal = 24 * canal / (1 + 0.3 * canal) + 3 * Math.exp(-b / 0.2); branche = branche * 20 + Math.exp(-b / 0.14);
+      }
+      for (let j = 1; j < n && k < MAX_TRAITS; j++) {
+        const q = f.par[j], m = f.m[j]; let ia, ib;
+        if (tete < 1.04) {
+          if (f.qa[j] > tete) continue;
+          ia = f.ca[j] * (canal + 11 * Math.exp((f.qa[j] - tete) * 15)); ib = f.cb[j] * (canal + 11 * Math.exp((f.qb[j] - tete) * 15));
+        } else { const g = m ? canal : branche; ia = f.ca[j] * g; ib = f.cb[j] * g; }
+        ia *= force; ib *= force; if (ia + ib < 0.03) continue;
+        const o = k++ * 12, j3 = j * 3, q3 = q * 3;
+        D[o] = p[q3] + dx; D[o + 1] = p[q3 + 1]; D[o + 2] = p[q3 + 2]; D[o + 3] = ia;
+        D[o + 4] = p[j3] + dx; D[o + 5] = p[j3 + 1]; D[o + 6] = p[j3 + 2]; D[o + 7] = ib;
+        D[o + 8] = a.w * f.e[j]; D[o + 9] = m ? a.te : a.te + 0.3; D[o + 10] = a.graine; D[o + 11] = age;
+      }
+      point(a.a, dx, force * Math.min(canal * 0.25, 7), a.w * 3.4, a.te);
+      if (tete > 1.04 && f.m[n - 1]) point(a.b, dx, force * Math.min(canal * 0.25, 7), a.w * 3.4, a.te);
+      const c = (e * GROUPES + a.g) * 9, F = lueur * force * a.l;
+      cumulL[c] += (a.a.x + dx) * F; cumulL[c + 1] += a.a.y * F; cumulL[c + 2] += a.a.z * F;
+      cumulL[c + 3] += (a.b.x + dx) * F; cumulL[c + 4] += a.b.y * F; cumulL[c + 5] += a.b.z * F; cumulL[c + 6] += a.te * F; cumulL[c + 7] += F;
     }
-    for (const n of nd) {                 // gerbe d'arcs à chaque nœud de Ranvier
-      const e = Math.exp(-Math.max(0, u - N.tAxe(n)) * 6) * (u > N.tAxe(n) - 0.05 ? 1 : 0);
-      if (e > 0.06) for (let i = 0; i < 13 * e; i++) { const [p, d] = surface(N.axone, n, 0.4, R); arcLibre(p.add(dx), d, 2.6 * (0.5 + e), R, 4 * e); }
-    }
-  } else if (s.phase === 'terminaisons') {
-    N.terminaisons.forEach((c, j) => { for (let i = 0; i < (j ? 4 : 6); i++) arcRampant(c, dx, k, 2.4, 0.32, R, 2.8); });
   }
-  /* Franchissement de la fente : les arcs relient le bouton au récepteur */
-  const f = lisse(TPS.fente - 0.2, TPS.fente + 0.25, u) * (1 - 0.5 * lisse(TPS.cycle - 0.4, TPS.cycle, u));
-  if (f > 0.02) N.terminaisons.forEach((c, j) => {
-    const ax = c.tangente(1), O = c.en(1).add(dx), nb = (j ? 5 : 9) * f;
-    for (let i = 0; i < nb; i++) {
-      const d = surface(c, 1, 0, R)[1], d2 = surface(c, 1, 0, R)[1], r = Math.sqrt(R()) * 0.75;
-      const a = O.clone().addScaledVector(d, r), b = O.clone().addScaledVector(ax, ECART).addScaledVector(d, r * 0.7).addScaledVector(d2, 0.2);
-      arcs.tracer(a, b, 0.13, 0.028, 3.2 * f * (0.3 + R()), couleurArc(R), R, d.clone().multiplyScalar(r * R() * 0.8), R() < 0.3 ? 1 : 0);
-    }
-    if (R() < 0.7 * f) arcLibre(O.clone().addScaledVector(ax, ECART / 2), surface(c, 1, 0, R)[1], 1.7, R, 2.4);
-  });
-  arcs.envoyer();
+  traits.instanceCount = k; tampon.clearUpdateRanges(); tampon.addUpdateRange(0, k * 12); tampon.needsUpdate = true;
+
+  /* Les groupes les plus lumineux deviennent des lumières pour la matière */
+  const choix = [];
+  for (let c = 0; c < cumulL.length; c += 9) if (cumulL[c + 7] > 0.01) choix.push(c);
+  choix.sort((a, b) => cumulL[b + 7] - cumulL[a + 7]);
+  for (let j = 1; j < NL; j++) {
+    const a = U.uLa.value[j], b = U.uLb.value[j], c = choix[j - 1];
+    if (c === undefined) { a.w = 0; continue; }
+    const F = cumulL[c + 7];
+    a.set(cumulL[c] / F, cumulL[c + 1] / F, cumulL[c + 2] / F, 0.85 * F / (1 + 0.12 * F) * REGLAGES.lumiere);
+    b.set(cumulL[c + 3] / F, cumulL[c + 4] / F, cumulL[c + 5] / F, cumulL[c + 6] / F);
+  }
 }
 
-/* Halos lumineux posés sur chaque tête de signal */
-const halos = Array.from({ length: NB_SYN }, () => {
-  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({ ...ADD, uniforms: { uF: { value: 0 } },
-    vertexShader: `varying vec2 vU; void main(){ vU = uv * 2. - 1.; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
-    fragmentShader: `varying vec2 vU; uniform float uF; void main(){ float r = length(vU); float b = smoothstep(1., .2, r);
-      gl_FragColor = vec4((vec3(.02,.12,.6) * exp(-r*5.) * .55 + vec3(.2,.7,1.) * exp(-r*r*110.) * .8 + vec3(.05,.35,1.) * exp(-abs(vU.y)*70. - abs(vU.x)*4.) * .35) * b * uF, 1.); }` }));
-  m.material.depthTest = false; m.renderOrder = 7; scene.add(m); return m;
-});
+/* ============ 12. IMAGE FINALE ============ */
+const triangle = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)));
+triangle.frustumCulled = false; const scenePlate = new THREE.Scene().add(triangle), camPlate = new THREE.Camera();
+const plein = (fs, uniforms, o) => new THREE.ShaderMaterial({ uniforms, depthTest: false, depthWrite: false, vertexShader: `varying vec2 vU; void main(){ vU = position.xy * .5 + .5; gl_Position = vec4(position.xy, 0., 1.); }`, fragmentShader: `varying vec2 vU; ${fs}`, ...o });
+function passe(mat, cible) { triangle.material = mat; rendu.setRenderTarget(cible); rendu.render(scenePlate, camPlate); }
 
-/* ============ 10. IMAGE FINALE ============ */
-const compo = new EffectComposer(rendu, new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 }));
-const bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), REGLAGES.halo, 0.6, 0.5);
-const finition = new ShaderPass({
-  uniforms: { tDiffuse: { value: null }, uG: { value: 0 }, uC: { value: 0 } },
-  vertexShader: `varying vec2 vU; void main(){ vU = uv; gl_Position = vec4(position.xy, 0., 1.); }`,
-  fragmentShader: /* glsl */`uniform sampler2D tDiffuse; uniform float uG, uC; varying vec2 vU;
-    float h(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
-    void main(){
-      vec2 d = vU - .5; float r2 = dot(d, d); vec2 o = d * r2 * (.003 + uC);
-      vec3 c = vec3(texture2D(tDiffuse, vU + o).r, texture2D(tDiffuse, vU).g, texture2D(tDiffuse, vU - o).b);
-      c *= 1. - smoothstep(.12, .62, r2) * .75;
-      c += (h(gl_FragCoord.xy + uG) - .5) * .022;
-      gl_FragColor = vec4(c, 1.);
-    }` });
-compo.addPass(new RenderPass(scene, camera)); compo.addPass(bloom); compo.addPass(new OutputPass()); compo.addPass(finition);
+/* Halo optique : l'image est réduite six fois puis remontée. Plus le halo est large, plus il
+   vire au bleu puis au violet, comme la lumière d'un arc diffusée par le milieu. */
+const TEINTES = [[0.17, 0.18, 0.19], [0.135, 0.17, 0.2], [0.09, 0.135, 0.19], [0.055, 0.085, 0.16], [0.04, 0.052, 0.125], [0.028, 0.03, 0.085]];
+const matBas = plein(/* glsl */`uniform sampler2D tI; uniform vec2 uPas; uniform float uPremier;
+  vec3 l(float x, float y){ return texture(tI, vU + uPas * vec2(x, y)).rgb; }
+  void main(){
+    vec3 c = (l(-.5,-.5) + l(.5,-.5) + l(-.5,.5) + l(.5,.5)) * .125 + l(0.,0.) * .125
+      + (l(-1.,0.) + l(1.,0.) + l(0.,-1.) + l(0.,1.)) * .0625 + (l(-1.,-1.) + l(1.,-1.) + l(-1.,1.) + l(1.,1.)) * .03125;
+    if (uPremier > .5){ if (!(c.r + c.g + c.b < 1e6)) c = vec3(0.); c = max(c - .012, 0.); c = min(c, vec3(60.)); }
+    gl_FragColor = vec4(c, 1.);
+  }`, { tI: { value: null }, uPas: { value: new THREE.Vector2() }, uPremier: { value: 0 } });
+const matHaut = plein(/* glsl */`uniform sampler2D tI; uniform vec2 uPas; uniform vec3 uGain;
+  vec3 l(float x, float y){ return texture(tI, vU + uPas * vec2(x, y)).rgb; }
+  void main(){ gl_FragColor = vec4(uGain * (l(0.,0.) * 4. + (l(-1.,0.) + l(1.,0.) + l(0.,-1.) + l(0.,1.)) * 2. + l(-1.,-1.) + l(1.,-1.) + l(-1.,1.) + l(1.,1.)) / 16., 1.); }`,
+  { tI: { value: null }, uPas: { value: new THREE.Vector2() }, uGain: { value: new THREE.Color() } },
+  { blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.ConstantColorFactor, blendColor: new THREE.Color(), transparent: true });
+const matFinal = plein(/* glsl */`uniform sampler2D tI, tH; uniform float uGrain, uAber, uHalo, uAspect; uniform vec4 uChoc[3];
+  float h(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+  vec3 film(vec3 v){                       // courbe ACES : le cœur d'un arc sature au blanc, son halo garde sa couleur
+    v = mat3(.59719,.076,.0284, .35458,.90834,.13383, .04823,.01566,.83777) * (v / .6);
+    v = (v * (v + .0245786) - .000090537) / (v * (.983729 * v + .432951) + .238081);
+    return clamp(mat3(1.60475,-.10208,-.00327, -.53108,1.10813,-.07276, -.07367,-.00605,1.07602) * v, 0., 1.);
+  }
+  void main(){
+    vec2 u = vU;
+    for (int i = 0; i < 3; i++){            // onde de choc : le milieu se comprime et dévie la lumière
+      vec4 c = uChoc[i]; if (c.w <= 0.) continue;
+      vec2 d = (u - c.xy) * vec2(uAspect, 1.); float r = length(d), w = (r - c.z) / (.012 + .16 * c.z);
+      u -= d / max(r, 1e-3) / vec2(uAspect, 1.) * exp(-w * w) * w * c.w;
+    }
+    vec2 d = u - .5; float r2 = dot(d, d); vec2 o = d * r2 * uAber;
+    vec3 c = vec3(texture(tI, u + o).r, texture(tI, u).g, texture(tI, u - o).b);
+    if (!(c.r + c.g + c.b < 1e6)) c = vec3(0.);
+    c = film((max(c, 0.) + texture(tH, u).rgb * uHalo) * (1. - smoothstep(.1, .62, r2) * .8));
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-5)), vec3(1. / 2.4)) - .055, step(.0031308, c));
+    gl_FragColor = vec4(c + (h(gl_FragCoord.xy + uGrain) - .5) * .022, 1.);
+  }`, { tI: { value: null }, tH: { value: null }, uGrain: { value: 0 }, uAber: { value: 0 }, uHalo: { value: REGLAGES.halo }, uAspect: { value: 1 }, uChoc: { value: [0, 1, 2].map(() => new THREE.Vector4()) } });
 
-let densite = Math.min(devicePixelRatio || 1, REGLAGES.nettete);
+const CIBLE = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+const image = new THREE.WebGLRenderTarget(4, 4, { ...CIBLE, depthBuffer: true, samples: 4 });
+const etages = TEINTES.map(() => new THREE.WebGLRenderTarget(4, 4, CIBLE));
+function composer() {
+  rendu.setRenderTarget(image); rendu.render(scene, camera);
+  rendu.autoClear = false;
+  let src = image;
+  etages.forEach((e, i) => {
+    const u = matBas.uniforms; u.tI.value = src.texture; u.uPas.value.set(1 / src.width, 1 / src.height); u.uPremier.value = i ? 0 : 1;
+    passe(matBas, e); src = e;
+  });
+  for (let i = etages.length - 2; i >= 0; i--) {
+    const u = matHaut.uniforms, e = etages[i + 1]; u.tI.value = e.texture; u.uPas.value.set(1 / e.width, 1 / e.height);
+    u.uGain.value.setRGB(...(i === etages.length - 2 ? TEINTES[i + 1] : [1, 1, 1]), THREE.LinearSRGBColorSpace); matHaut.blendColor.setRGB(...TEINTES[i], THREE.LinearSRGBColorSpace);
+    passe(matHaut, etages[i]);
+  }
+  matFinal.uniforms.tI.value = image.texture; matFinal.uniforms.tH.value = etages[0].texture;
+  passe(matFinal, null); rendu.autoClear = true;
+}
+
+const DENSITE = Math.min(devicePixelRatio || 1, REGLAGES.nettete); let densite = DENSITE;
 function taille() {
   const w = innerWidth || 1, h = innerHeight || 1;
-  camera.aspect = w / h; camera.fov = 50; camera.updateProjectionMatrix();
+  camera.aspect = w / h; camera.updateProjectionMatrix();
   rendu.setPixelRatio(densite); rendu.setSize(w, h, false);
-  compo.setPixelRatio(densite); compo.setSize(w, h);
-  U.uPx.value = h * densite * 0.5 / Math.tan(camera.fov * Math.PI / 360);
+  let x = rendu.domElement.width, y = rendu.domElement.height;
+  U.uEcran.value.set(x, y); U.uPx.value = y * 0.5 / Math.tan(camera.fov * Math.PI / 360); matFinal.uniforms.uAspect.value = w / h;
+  image.setSize(x, y);
+  for (const e of etages) { x = Math.max(2, x >> 1); y = Math.max(2, y >> 1); e.setSize(x, y); }
 }
 addEventListener('resize', taille); taille();
 
-/* ============ 11. BOUCLE INFINIE ============ */
+/* ============ 13. BOUCLE INFINIE ============ */
 function dessiner(t) {
   const s = influx(t), w = t / T * 6.283185, { u } = s;
   U.uPhase.value = w;
-  U.uOnde.value.set(Math.cos(w), Math.sin(w), Math.sin(w * 2) * 0.6).multiplyScalar(4);
 
-  /* Intensité : bouffée au soma, éclat à chaque nœud, crépitement à la synapse */
+  /* Bouffée au soma, éclat à chaque nœud, crépitement à la synapse */
   let force = 1;
   if (s.phase === 'soma') force = 1 + 1.6 * s.k;
   if (s.phase === 'axone') { force = 0.9 + 1.4 * Math.exp(-s.k * 14); for (const n of s.N.noeuds) { const d = u - s.N.tAxe(n); if (d > -0.05) force += 1.1 * Math.exp(-Math.max(0, d) * 8); } }
   if (s.phase === 'fente') force = 1 + 0.5 * Math.sin(s.k * Math.PI);
-  U.uLum.value = force * .62; U.uTete.value.copy(s.tetes[0]);
-  finition.uniforms.uC.value = 0.003 * force; finition.uniforms.uG.value = Math.floor(t * 24) % 97;
+  U.uLum.value = force * 0.62; U.uTete.value.copy(s.tetes[0]);
+  const l0 = U.uLa.value[0], m0 = U.uLb.value[0];
+  l0.set(...s.tetes[0], force * 0.8 * REGLAGES.lumiere); m0.set(...s.tetes[0], 0.1);
 
-  placerCamera(t);
-  principaux.forEach((e, j) => {
-    const i = s.i + j - 2; e.g.position.x = i * L; e.poser(FINS, mod(i, K), t - i * TPS.cycle);
+  /* Ondes de choc et secousses, aux décharges fortes */
+  const ch = []; let secousse = 0;
+  for (let e = 0; e < 2; e++) for (const [tc, p, f] of SCENARIO[mod(s.i - e, K)].chocs) {
+    const d = t - (s.i - e) * TPS.cycle - tc; if (d < 0 || d > 0.7) continue;
+    secousse += f * Math.exp(-d * 9); ch.push([d, V(p.x + (s.i - e) * L, p.y, p.z), f]);
+  }
+  placerCamera(t, secousse); camera.updateMatrixWorld();
+  matFinal.uniforms.uChoc.value.forEach((c, j) => {
+    c.w = 0; if (!ch[j] || calme.matches) return;
+    const [d, p, f] = ch[j], z = -p.clone().applyMatrix4(camera.matrixWorldInverse).z; if (z < 1) return;
+    p.project(camera); c.set(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5, (0.3 + 8 * d) * U.uPx.value / z / U.uEcran.value.y, 0.02 * f * Math.exp(-d * 6) * Math.min(1, 8 / z));
   });
+  matFinal.uniforms.uAber.value = 0.003 + 0.004 * Math.min(force, 3); matFinal.uniforms.uGrain.value = Math.floor(t * 24) % 97;
+
+  principaux.forEach((e, j) => { const i = s.i + j - 1; e.g.position.x = i * L; e.poser(mod(i, K), t - i * TPS.cycle); });
   for (const c of chaines) c.places.forEach((e, j) => {
     const i = c.sens * (Math.round((camera.position.x + 25 - c.x) / L) + j - 2);
     e.g.position.set(c.x + c.sens * i * L, c.y, c.z); e.g.rotation.set(c.rot, c.sens < 0 ? Math.PI : 0, 0);
-    e.poser(LOIN, mod(i, K), mod(t + c.ph - i * TPS.cycle, T) - 1);
+    e.poser(mod(i, K), mod(t + c.ph - i * TPS.cycle, T) - 1);
   });
-  electricite(t, s);
-  halos.forEach((m, j) => {
-    const p = s.tetes[j]; m.visible = !!p; if (!p) return;
-    const petit = s.phase === 'fente' ? 0.45 : s.phase === 'soma' ? 1.5 : 1;
-    m.position.copy(p); m.quaternion.copy(camera.quaternion);
-    m.scale.setScalar((j ? 4 : 7) * petit * (0.8 + 0.2 * force)); m.material.uniforms.uF.value = (j ? 0.7 : 1.1) * Math.min(force, 2);
+  allumer(t, s);
+
+  /* Plasma des synapses : celles que le signal franchit, ou vient de franchir */
+  const q = u < 1 ? s.i - 1 : s.i, uq = t - q * TPS.cycle, fp = lisse(TPS.fente - 0.15, TPS.fente + 0.2, uq) * (1 - lisse(TPS.cycle - 0.15, TPS.cycle + 0.45, uq));
+  plasmas.forEach((m, j) => {
+    m.visible = fp > 0.003; if (!m.visible) return;
+    const c = PRES[mod(q, K)].terminaisons[j], ax = c.tangente(1), [e, f] = perpendiculaires(ax), o = c.en(1).addScaledVector(ax, ECART / 2).add(V(q * L));
+    m.matrix.makeBasis(ax, e, f).setPosition(o); m.matrixWorldNeedsUpdate = true;
+    m.userData.f = fp * lisse(2, 5, o.distanceTo(camera.position)) * (0.8 + 0.2 * Math.sin(uq * 37 + j * 2) * Math.sin(uq * 23 + j)); m.userData.t = uq + j * 3.7;
   });
-  compo.render();
+  composer();
 }
 
-let temps = 0, avant = 0, lent = 0, mesures = 0;
+let temps = 0, avant = 0, vues = 0, lent = 0, mesures = 0, depart = 0, fige = false;
 function boucle(ms) {
   requestAnimationFrame(boucle);
   const dt = (ms - avant) / 1000; avant = ms;
   temps = mod(temps + Math.min(Math.max(dt, 0), 0.05) * REGLAGES.vitesse, T);
-  /* Machine trop lente : on baisse la définition plutôt que la fluidité */
-  if (dt < 0.25) { lent += dt; mesures++; }
+  /* Machine trop lente : on baisse la définition plutôt que la fluidité. Si même au minimum
+     ça ne change rien, c'est que la limite vient d'ailleurs : on remet la définition. */
+  if (dt < 0.25 && ++vues > 40) { lent += dt; mesures++; }
   if (mesures >= 50) {
-    if (lent / mesures > 0.0235 && densite > 0.5) { densite = Math.max(0.5, densite * 0.8); taille(); }
-    lent = mesures = 0;
+    const m = lent / mesures; lent = mesures = 0;
+    if (!fige && m > 0.0235) {
+      if (densite > 0.5) { depart ||= m; densite = Math.max(0.5, densite * 0.8); }
+      else { fige = true; if (m > depart * 0.92) densite = DENSITE; }
+      taille();
+    }
   }
   dessiner(temps);
 }
+/* Avant de commencer, tout est dessiné une fois, même hors champ : la carte graphique
+   prépare ses programmes et ses géométries maintenant, pas en pleine animation. */
+const cadres = []; scene.traverse(o => { if (o.frustumCulled) cadres.push(o); });
+for (const o of cadres) o.frustumCulled = false;
+for (let v = 0; v < K; v++) dessiner(v * TPS.cycle + 7.3);
+for (const o of cadres) o.frustumCulled = true;
 requestAnimationFrame(boucle);
 </script>
 </body>
